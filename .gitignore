@@ -1,0 +1,8 @@
+.gradle/
+**/build/
+**/.cxx/
+local.properties
+*.iml
+# Local captures from the connected phone
+/PanelShelf screenshot.png
+/PanelShelf latest screenshot.png

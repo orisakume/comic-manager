@@ -1,0 +1,14 @@
+<resources>
+    <style name="PanelTheme" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:colorAccent">#ffd0e6</item>
+        <item name="android:windowActionModeOverlay">true</item>
+        <item name="android:windowBackground">#281c2e</item>
+    </style>
+    <style name="PanelDialogDark" parent="android:style/Theme.Material.Dialog.Alert">
+        <item name="android:colorAccent">#ffd0e6</item>
+    </style>
+    <style name="PanelDialogLight" parent="android:style/Theme.Material.Light.Dialog.Alert">
+        <item name="android:colorAccent">#793d62</item>
+    </style>
+</resources>
