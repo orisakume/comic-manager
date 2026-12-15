@@ -2,6 +2,7 @@ package com.panelshelf.reader;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.Dialog;
 import android.content.*;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
@@ -14,6 +15,7 @@ import android.text.TextUtils;
 import android.util.LruCache;
 import android.view.*;
 import android.widget.*;
+import org.json.JSONObject;
 
 import java.util.*;
 import java.util.concurrent.*;
@@ -22,6 +24,7 @@ public final class MainActivity extends Activity {
     private static final int PICK_FOLDER = 41;
     private static final int PICK_FILES = 42;
     private static final int CHANGE_FOLDER = 43;
+    private static final int EXPORT_BACKUP = 44, IMPORT_BACKUP = 45;
     private static final int MATCH = -1, WRAP = -2;
     private static final String STORAGE = "com.android.externalstorage.documents";
 
@@ -34,6 +37,9 @@ public final class MainActivity extends Activity {
     private final Set<String> pendingCovers = new HashSet<>();
     private final Set<String> failedCovers = new HashSet<>();
     private LibraryStore store;
+    private ReadingData reading;
+    private View nextVolumeButton;
+    private String openedReadingKey;
     private LibraryStore.Library active;
     private List<LibraryStore.Comic> comics = List.of();
     private LinearLayout root;
@@ -46,7 +52,13 @@ public final class MainActivity extends Activity {
     private int shownSelection = -1;
     private float rotatedHeaderFraction;
     private float rotatedRowFraction = -1;
-    private TextView comicTitle, comicPosition, previous, next;
+    private ExpandableTitle comicTitle;
+    private TextView comicPosition;
+    private AppLock appLock;
+    private Dialog lockScreen;
+    private Dialog settingsScreen;
+    private boolean appVisible;
+    private final ArrayDeque<Runnable> pendingUnlockedActions = new ArrayDeque<>();
     private ReaderView reader;
     private View readerControls;
     private TextView pageBadge;
@@ -65,8 +77,10 @@ public final class MainActivity extends Activity {
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        appLock = new AppLock(this);
         try {
             store = new LibraryStore(this);
+            reading = new ReadingData(store.prefs);
         } catch (Exception error) {
             dark = true;
             palette();
@@ -88,7 +102,9 @@ public final class MainActivity extends Activity {
         dark = darkForTheme(getResources().getConfiguration());
         palette();
         showHome();
-        if (pickerRequest == 0 && state != null && state.getBoolean("folderDialog")) showFolderForm();
+        if (pickerRequest == 0 && state != null && state.getBoolean("folderDialog")) {
+            whenUnlocked(this::showFolderForm);
+        }
     }
 
     @Override protected void onSaveInstanceState(Bundle state) {
@@ -118,13 +134,12 @@ public final class MainActivity extends Activity {
 
     private void palette() {
         amoled = store != null && themeChoice() == 3;
-        background = amoled ? Color.BLACK : dark ? 0xff281c2e : 0xffdecfd3;
-        text = dark ? 0xfffff5fb : 0xff2c1c2f;
-        muted = dark ? 0xffdfc8db : 0xff534055;
-        accent = dark ? 0xffffd0e6 : 0xff793d62;
-        onAccent = dark ? 0xff321828 : 0xff381e30;
+        background = amoled ? Color.BLACK : dark ? 0xff0c1019 : 0xffeef2fb;
+        text = dark ? 0xfff0f4ff : 0xff172137;
+        muted = dark ? 0xffaebbd1 : 0xff4c5d79;
+        accent = dark ? 0xffa6c7ff : 0xff2053a4;
+        onAccent = dark ? 0xff102039 : Color.WHITE;
     }
-
     private void systemBars() {
         Window window = getWindow();
         WindowManager.LayoutParams attributes = window.getAttributes();
@@ -201,36 +216,94 @@ public final class MainActivity extends Activity {
         return drawable;
     }
 
-    private GlassSurface glass(int radius, boolean raised) {
-        if (amoled) {
-            return new GlassSurface(dp(radius), raised ? 0xff211b22 : 0xff151216,
-                    raised ? 0xff100d11 : 0xff080709, 0x99bfa0b8, 0x585c4256);
-        }
-        if (dark) {
-            return new GlassSurface(dp(radius), raised ? 0xf15d3f5b : 0x9b70516f,
-                    raised ? 0xf036253d : 0x8036263d, 0xadffdef1, 0x38a27699);
-        }
-        return new GlassSurface(dp(radius), raised ? 0xffe7d7dc : 0xdce6d5dd,
-                raised ? 0xf4f6e4ef : 0x96f3ddeb, 0xf5ffffff, 0x70af83a0);
+    private Drawable glass(int radius, boolean raised) {
+        int fill = amoled ? (raised ? 0xff12151d : 0xff0c1018)
+                : dark ? (raised ? 0xff1b263b : 0xff141e30)
+                : raised ? 0xfffafbff : 0xffe2ebfa;
+        return shape(fill, dark ? 0xff324661 : 0xffb8c9e5, radius);
     }
 
     private RippleDrawable glassRipple(int radius, boolean primary) {
-        GlassSurface fill = glass(radius, false);
-        if (primary) {
-            fill = dark
-                    ? new GlassSurface(dp(radius), 0xffffdfc9, 0xffefb7e0, Color.WHITE, 0xffcc8bbb)
-                    : new GlassSurface(dp(radius), 0xffe3b9bb, 0xffcc9fbf, 0xffedcbd0, 0xffa47b99);
-        }
-        return new RippleDrawable(ColorStateList.valueOf(primary ? 0x33a45f87 : 0x33b374a3),
+        Drawable fill = primary
+                ? shape(dark ? 0xffa6c7ff : 0xff2456a8, 0, radius)
+                : glass(radius, false);
+        return new RippleDrawable(ColorStateList.valueOf(dark ? 0x447799cb : 0x28425d91),
                 fill, shape(Color.WHITE, 0, radius));
     }
 
+    private final class ExpandableTitle extends LinearLayout {
+        private final TextView title;
+        private final ImageButton expand;
+        private final int lines;
+        private String fullTitle = "";
+        private boolean expanded;
+
+        ExpandableTitle(int size, int color, int lines) {
+            super(MainActivity.this);
+            this.lines = lines;
+            setGravity(Gravity.CENTER_VERTICAL);
+            title = label("", size, color, true);
+            title.setMaxLines(lines);
+            title.setEllipsize(TextUtils.TruncateAt.END);
+            addView(title, new LinearLayout.LayoutParams(0, WRAP, 1));
+            expand = iconButton(R.drawable.ic_chevron_down, "Expand title", this::toggleExpanded);
+            expand.setFocusable(false);
+            expand.setVisibility(GONE);
+            addView(expand, new LinearLayout.LayoutParams(dp(48), dp(48)));
+        }
+
+        void setText(String value) {
+            if (fullTitle.equals(value)) return;
+            fullTitle = value;
+            title.setText(value);
+            if (expanded) toggleExpanded();
+        }
+
+        private void toggleExpanded() {
+            expanded = !expanded;
+            title.setMaxLines(expanded ? Integer.MAX_VALUE : lines);
+            title.setEllipsize(expanded ? null : TextUtils.TruncateAt.END);
+            expand.setContentDescription(expanded ? "Collapse title" : "Expand title");
+            expand.setRotation(expanded ? 180f : 0f);
+        }
+
+        @Override protected void onMeasure(int widthSpec, int heightSpec) {
+            int width = MeasureSpec.getSize(widthSpec) - getPaddingLeft() - getPaddingRight();
+            boolean overflow = false;
+            if (!fullTitle.isEmpty() && width > 0) {
+                android.text.StaticLayout layout = android.text.StaticLayout.Builder.obtain(
+                        fullTitle, 0, fullTitle.length(), title.getPaint(), width)
+                        .setMaxLines(lines).setEllipsize(TextUtils.TruncateAt.END).build();
+                overflow = layout.getLineCount() > 0 &&
+                        layout.getEllipsisCount(layout.getLineCount() - 1) > 0;
+            }
+            int visibility = expanded || overflow ? VISIBLE : GONE;
+            if (expand.getVisibility() != visibility) expand.setVisibility(visibility);
+            super.onMeasure(widthSpec, heightSpec);
+        }
+    }
+
+    private int signalColor() {
+        return dark ? 0xffffa5b2 : 0xff9e2944;
+    }
+
+    private ImageButton iconButton(int resource, String description, Runnable action) {
+        ImageButton icon = new ImageButton(this);
+        icon.setImageResource(resource);
+        icon.setImageTintList(ColorStateList.valueOf(accent));
+        icon.setScaleType(ImageView.ScaleType.CENTER);
+        icon.setBackground(glassRipple(24, false));
+        icon.setPadding(0, 0, 0, 0);
+        icon.setContentDescription(description);
+        icon.setOnClickListener(view -> action.run());
+        return icon;
+    }
     private TextView button(String value, boolean primary, Runnable action) {
         TextView view = label(value, 14, primary ? onAccent : text, true);
         view.setGravity(Gravity.CENTER);
         view.setMinHeight(dp(48));
         view.setPadding(dp(14), dp(8), dp(14), dp(8));
-        view.setBackground(glassRipple(primary ? 26 : 21, primary));
+        view.setBackground(glassRipple(primary ? 26 : 24, primary));
         view.setOnClickListener(v -> action.run());
         view.setFocusable(true);
         view.setAccessibilityDelegate(new View.AccessibilityDelegate() {
@@ -274,8 +347,8 @@ public final class MainActivity extends Activity {
         page.setPadding(dp(26), dp(35), dp(26), dp(35));
         scroll.addView(page, new ScrollView.LayoutParams(MATCH, WRAP));
         LinearLayout content = column();
-        content.setGravity(Gravity.CENTER_HORIZONTAL);
-        content.setPadding(dp(22), dp(27), dp(22), dp(22));
+        content.setGravity(Gravity.START);
+        content.setPadding(dp(26), dp(26), dp(26), dp(24));
         content.setBackground(glass(36, true));
         int available = getResources().getDisplayMetrics().widthPixels - dp(52);
         page.addView(content, new LinearLayout.LayoutParams(Math.min(dp(460), available), WRAP));
@@ -287,21 +360,23 @@ public final class MainActivity extends Activity {
         TextView brand = label("Comic Manager", 42, text, true);
         brand.setTypeface(Typeface.create("sans-serif-black", Typeface.NORMAL));
         brand.setLetterSpacing(-.045f);
-        brand.setGravity(Gravity.CENTER);
+        brand.setGravity(Gravity.START);
         content.addView(brand);
         gap(content, 10);
         TextView tagline = label("Your comics, offline", 23, accent, true);
-        tagline.setGravity(Gravity.CENTER);
+        tagline.setGravity(Gravity.START);
         content.addView(tagline);
         gap(content, 15);
         TextView description = label("Choose a folder to browse your covers and read your comics in one app. Your files stay on your device.", 16, muted, false);
-        description.setGravity(Gravity.CENTER);
+        description.setGravity(Gravity.START);
         description.setLineSpacing(dp(4), 1f);
         content.addView(description);
         gap(content, 27);
         content.addView(button("Create your first library", true, () -> beginFolder(false)), new LinearLayout.LayoutParams(MATCH, WRAP));
         gap(content, 10);
         content.addView(button("Add an existing library", false, () -> beginFolder(true)), new LinearLayout.LayoutParams(MATCH, WRAP));
+        gap(content, 10);
+        content.addView(button("Restore a backup", false, () -> pickBackup(false)), new LinearLayout.LayoutParams(MATCH, WRAP));
         setShelfContent(scroll);
         content.setAlpha(0f);
         content.setTranslationY(dp(12));
@@ -362,53 +437,43 @@ public final class MainActivity extends Activity {
         boolean landscape = landscapeShelf();
         root.setPadding(dp(22), dp(10), dp(22), 0);
         LinearLayout heading = line();
-        TextView wordmark = label("Comic Manager", 29, text, true);
-        wordmark.setTypeface(Typeface.create("sans-serif-black", Typeface.NORMAL));
-        wordmark.setLetterSpacing(-.045f);
-        wordmark.setSingleLine(true);
+        ImageView mark = new ImageView(this);
+        mark.setImageResource(R.drawable.ic_panelshelf);
+        mark.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        LinearLayout.LayoutParams markSlot = new LinearLayout.LayoutParams(dp(32), dp(32));
+        markSlot.setMarginEnd(dp(8));
+        heading.addView(mark, markSlot);
+        TextView wordmark = label("Comic Manager", 18, text, true);
+        wordmark.setMaxLines(2);
         wordmark.setEllipsize(TextUtils.TruncateAt.END);
-        if (landscape) wordmark.setTextSize(23);
-        LinearLayout.LayoutParams brandLayout = landscape ? new LinearLayout.LayoutParams(WRAP, WRAP)
-                : new LinearLayout.LayoutParams(0, WRAP, 1);
-        if (landscape) brandLayout.rightMargin = dp(14);
-        heading.addView(wordmark, brandLayout);
-        if (!landscape) {
-            heading.addView(button("Settings", false, this::settings));
-            root.addView(heading);
-            gap(root, 17);
-        }
-
-        LinearLayout libraryLine = line();
-        View pill = libraryPill();
-        libraryLine.addView(pill, new LinearLayout.LayoutParams(WRAP, dp(48)));
-        libraryLine.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1));
+        heading.addView(wordmark, new LinearLayout.LayoutParams(0, WRAP, 1));
+        heading.addView(compactHomeAction(R.drawable.ic_search, "Search libraries", this::searchLibraries),
+                new LinearLayout.LayoutParams(dp(48), dp(48)));
         if (active != null) {
-            TextView manage = button("Manage", false, this::manageLibrary);
-            manage.setContentDescription("Manage library");
-            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(WRAP, WRAP);
-            params.leftMargin = dp(10);
-            libraryLine.addView(manage, params);
+            heading.addView(compactHomeAction(R.drawable.ic_manage_library, "Manage library", this::manageLibrary),
+                    new LinearLayout.LayoutParams(dp(48), dp(48)));
         }
-        if (landscape) {
-            LinearLayout.LayoutParams settings = new LinearLayout.LayoutParams(WRAP, WRAP);
-            settings.leftMargin = dp(8);
-            libraryLine.addView(button("Settings", false, this::settings), settings);
-            heading.addView(libraryLine, new LinearLayout.LayoutParams(0, WRAP, 1));
-            root.addView(heading);
-        } else {
-            root.addView(libraryLine);
-        }
-        gap(root, 8);
+        heading.addView(compactHomeAction(R.drawable.ic_settings_gear, "Settings", this::settings),
+                new LinearLayout.LayoutParams(dp(48), dp(48)));
+        root.addView(heading, new LinearLayout.LayoutParams(MATCH, WRAP));
+        gap(root, 6);
+
+        LinearLayout librarySummary = column();
+        root.addView(librarySummary, new LinearLayout.LayoutParams(MATCH, WRAP));
+        librarySummary.addView(libraryPill(), new LinearLayout.LayoutParams(WRAP, dp(48)));
         if (active != null) {
             String count = loading ? "Scanning storage…" : comics.size() + (comics.size() == 1 ? " comic" : " comics");
-            if (unavailable) count += " · Some files are unavailable";
-            root.addView(label(count, 13, muted, false));
+            TextView libraryCount = label(count, 13, muted, false);
+            libraryCount.setPadding(dp(12), dp(4), 0, 0);
+            librarySummary.addView(libraryCount, new LinearLayout.LayoutParams(MATCH, WRAP));
         }
 
+        gap(root, 8);
         if (comics.isEmpty()) {
             showEmpty(loading, unavailable);
         } else {
             showCarousel(comics, landscape);
+            continueShelf();
             gap(root, landscape ? 16 : 26);
             LinearLayout files = line();
             files.addView(label("Comic files", 22, text, true), new LinearLayout.LayoutParams(0, WRAP, 1));
@@ -456,6 +521,13 @@ public final class MainActivity extends Activity {
         });
     }
 
+    private ImageButton compactHomeAction(int icon, String description, Runnable action) {
+        ImageButton button = iconButton(icon, description, action);
+        button.setBackground(new android.graphics.drawable.InsetDrawable(glassRipple(18, false), dp(6)));
+        button.setPadding(0, 0, 0, 0);
+        return button;
+    }
+
     private View libraryPill() {
         LinearLayout pill = line();
         pill.setPadding(dp(12), 0, dp(12), 0);
@@ -463,9 +535,7 @@ public final class MainActivity extends Activity {
         TextView name = label(active == null ? "Your libraries" : active.name, 16, text, true);
         name.setMaxLines(1);
         name.setEllipsize(TextUtils.TruncateAt.END);
-        name.setMaxWidth(Math.max(dp(64), Math.min(dp(156),
-                getResources().getDisplayMetrics().widthPixels - dp(landscapeShelf() ? 415 : 205))));
-        pill.addView(name, new LinearLayout.LayoutParams(WRAP, WRAP));
+        pill.addView(name, new LinearLayout.LayoutParams(WRAP, WRAP, 1));
         TextView indicator = label(store.libraries.size() > 1 ? "↕" : "⌄", 20, accent, true);
         LinearLayout.LayoutParams indicatorParams = new LinearLayout.LayoutParams(WRAP, WRAP);
         indicatorParams.leftMargin = dp(8);
@@ -543,7 +613,8 @@ public final class MainActivity extends Activity {
     }
 
     private final class ComicRow extends LinearLayout {
-        private final TextView title, format, up, down;
+        private final ExpandableTitle title;
+        private final TextView format, up, down;
         private final ImageView thumbnail;
         private LibraryStore.Comic boundComic;
 
@@ -559,17 +630,15 @@ public final class MainActivity extends Activity {
             addView(card, new LinearLayout.LayoutParams(MATCH, WRAP));
             thumbnail = new ImageView(MainActivity.this);
             thumbnail.setScaleType(ImageView.ScaleType.FIT_CENTER);
-            thumbnail.setBackground(shape(background, 0, 6));
+            thumbnail.setBackground(shape(amoled ? Color.BLACK : dark ? 0xff172828 : 0xffdeded4, 0, 6));
             thumbnail.setClipToOutline(true);
             thumbnail.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
             LinearLayout.LayoutParams cover = new LinearLayout.LayoutParams(dp(44), dp(62));
             cover.rightMargin = dp(12);
             card.addView(thumbnail, cover);
             LinearLayout labels = column();
-            title = label("", 16, text, true);
-            title.setMaxLines(2);
-            title.setEllipsize(TextUtils.TruncateAt.END);
-            labels.addView(title);
+            title = new ExpandableTitle(16, text, 2);
+            labels.addView(title, new LinearLayout.LayoutParams(MATCH, WRAP));
             gap(labels, 5);
             format = label("", 12, muted, false);
             labels.addView(format);
@@ -687,7 +756,7 @@ public final class MainActivity extends Activity {
         LinearLayout controls = column();
         if (landscape) {
             LinearLayout split = line();
-            int carouselHeight = Math.max(dp(132), Math.min(dp(360), viewportHeight - dp(102)));
+            int carouselHeight = Math.max(dp(132), Math.min(dp(360), viewportHeight - dp(150)));
             split.addView(flow, new LinearLayout.LayoutParams(0, carouselHeight, 1));
             int controlsWidth = Math.max(dp(164), Math.min(dp(270), metrics.getBounds().width() * 34 / 100));
             LinearLayout.LayoutParams panel = new LinearLayout.LayoutParams(controlsWidth, WRAP);
@@ -695,7 +764,7 @@ public final class MainActivity extends Activity {
             split.addView(controls, panel);
             root.addView(split, new LinearLayout.LayoutParams(MATCH, WRAP));
         } else {
-            int carouselHeight = Math.max(dp(174), Math.min(dp(390), viewportHeight - dp(312)));
+            int carouselHeight = Math.max(dp(174), Math.min(dp(390), viewportHeight - dp(355)));
             LinearLayout.LayoutParams carousel = new LinearLayout.LayoutParams(MATCH, carouselHeight);
             root.addView(flow, carousel);
             gap(root, 12);
@@ -704,25 +773,16 @@ public final class MainActivity extends Activity {
         LinearLayout focus = line();
         focus.setPadding(dp(7), dp(7), dp(7), dp(7));
         focus.setBackground(glass(24, false));
-        previous = button("‹", false, () -> flow.animateTo(flow.selected() - 1));
-        previous.setContentDescription("Previous comic");
-        next = button("›", false, () -> flow.animateTo(flow.selected() + 1));
-        next.setContentDescription("Next comic");
-        focus.addView(previous, new LinearLayout.LayoutParams(dp(48), dp(48)));
         LinearLayout selection = column();
         selection.setGravity(Gravity.CENTER);
         selection.setPadding(dp(8), 0, dp(8), 0);
-        comicTitle = label("", 20, text, true);
-        comicTitle.setMaxLines(2);
-        comicTitle.setEllipsize(TextUtils.TruncateAt.END);
-        comicTitle.setGravity(Gravity.CENTER);
-        selection.addView(comicTitle);
+        comicTitle = new ExpandableTitle(18, text, 2);
+        selection.addView(comicTitle, new LinearLayout.LayoutParams(MATCH, WRAP));
         gap(selection, 6);
-        comicPosition = label("", 12, muted, false);
+        comicPosition = label("", 12, signalColor(), true);
         comicPosition.setGravity(Gravity.CENTER);
         selection.addView(comicPosition);
         focus.addView(selection, new LinearLayout.LayoutParams(0, WRAP, 1));
-        focus.addView(next, new LinearLayout.LayoutParams(dp(48), dp(48)));
         controls.addView(focus);
         updateSelection();
         gap(controls, 12);
@@ -748,10 +808,6 @@ public final class MainActivity extends Activity {
         comicTitle.setText(comics.get(index).title());
         preloadCovers(index);
         comicPosition.setText((index + 1) + " / " + comics.size());
-        previous.setEnabled(index > 0);
-        previous.setAlpha(index > 0 ? 1f : .38f);
-        next.setEnabled(index < comics.size() - 1);
-        next.setAlpha(index < comics.size() - 1 ? 1f : .38f);
     }
 
     private void cancelScan() {
@@ -831,8 +887,10 @@ public final class MainActivity extends Activity {
                 AlertDialog alert = super.create();
                 alert.setOnShowListener(ignored -> {
                     Window window = alert.getWindow();
-                    if (window != null) window.setBackgroundDrawable(
-                            new InsetDrawable(glass(30, true), dp(14), dp(8), dp(14), dp(8)));
+                    if (window != null) {
+                        secureDialog(window);
+                        window.setBackgroundDrawable(new InsetDrawable(glass(30, true), dp(14), dp(8), dp(14), dp(8)));
+                    }
                 });
                 return alert;
             }
@@ -1082,6 +1140,14 @@ public final class MainActivity extends Activity {
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
         pickerRequest = 0;
+        whenUnlocked(() -> handlePickerResult(request, result, data));
+    }
+
+    private void handlePickerResult(int request, int result, Intent data) {
+        if (request == EXPORT_BACKUP || request == IMPORT_BACKUP) {
+            if (result == RESULT_OK && data != null && data.getData() != null) backupResult(request, data.getData());
+            return;
+        }
         if (request == PICK_FOLDER || request == CHANGE_FOLDER) {
             Uri tree = data == null ? null : data.getData();
             if (result == RESULT_OK && tree != null && remember(tree, data)) {
@@ -1105,12 +1171,19 @@ public final class MainActivity extends Activity {
         LibraryStore.Library library = byId(pickerLibraryId);
         if (library == null) return;
         LibraryStore.Library updated = new LibraryStore.Library(library.id, library.name, tree);
-        updated.extra.addAll(library.extra);
-        updated.hidden.addAll(library.hidden);
-        updated.order.addAll(library.order);
+        for (Uri entry : library.extra) {
+            String key = LibraryStore.key(entry);
+            String mapped = ReadingData.remap(key, library.folder, tree);
+            updated.extra.add(key.equals(mapped) ? entry : DocumentsContract.buildDocumentUriUsingTree(
+                    tree, mapped.substring(tree.getAuthority().length() + 1)));
+        }
+        for (String key : library.hidden) updated.hidden.add(ReadingData.remap(key, library.folder, tree));
+        for (String key : library.order) updated.order.add(ReadingData.remap(key, library.folder, tree));
+        library.series.forEach((key, name) -> updated.series.put(ReadingData.remap(key, library.folder, tree), name));
         int index = store.libraries.indexOf(library);
         store.libraries.set(index, updated);
         if (save()) {
+            reading.reconnect(library.folder, tree);
             shelfCache.remove(updated.id);
             selectLibrary(updated);
         }
@@ -1180,6 +1253,7 @@ public final class MainActivity extends Activity {
         }), new LinearLayout.LayoutParams(MATCH, WRAP));
         gap(panel, 14);
         managementAction(panel, sheet, "Rename library", () -> rename(library));
+        managementAction(panel, sheet, "Series", this::showSeries);
         managementAction(panel, sheet, "Rescan folder", () -> scan(true));
         managementAction(panel, sheet, "Change storage folder", () -> {
             pickerLibraryId = library.id;
@@ -1196,7 +1270,8 @@ public final class MainActivity extends Activity {
             sheet.dismiss();
             deleteLibrary(library);
         });
-        delete.setTextColor(dark ? 0xffffa9ab : 0xff9b2132);
+        delete.setTextColor(dark ? 0xffffb3bc : 0xffa9233c);
+        delete.setBackground(shape(dark ? 0xff391a27 : 0xffffe2e6, dark ? 0xff713248 : 0xffe0a0ae, 20));
         panel.addView(delete, new LinearLayout.LayoutParams(MATCH, WRAP));
 
         ScrollView scroll = new ScrollView(this);
@@ -1204,6 +1279,7 @@ public final class MainActivity extends Activity {
         sheet.setContentView(scroll);
         Window window = sheet.getWindow();
         if (window != null) {
+            secureDialog(window);
             window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
             window.setGravity(Gravity.BOTTOM);
         }
@@ -1288,18 +1364,317 @@ public final class MainActivity extends Activity {
                 }).show();
     }
 
-    private void settings() {
+    @Override protected void onStart() {
+        super.onStart();
+        appVisible = true;
+        if (appLock != null && appLock.locked()) showLockScreen();
+    }
+
+    @Override protected void onStop() {
+        appVisible = false;
+        if (appLock != null) appLock.background();
+        super.onStop();
+    }
+
+    private void whenUnlocked(Runnable action) {
+        if (appLock != null && appLock.locked()) {
+            pendingUnlockedActions.addLast(action);
+        } else {
+            action.run();
+        }
+    }
+
+    private void secureDialog(Window window) {
+        if (appLock != null && appLock.enabled()) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+    }
+
+    private void showFullScreenDialog(Dialog dialog, View content) {
+        dialog.setContentView(content);
+        Window window = dialog.getWindow();
+        if (window != null) {
+            window.setBackgroundDrawable(new ColorDrawable(background));
+            WindowManager.LayoutParams attributes = window.getAttributes();
+            attributes.layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+            window.setAttributes(attributes);
+            window.setDecorFitsSystemWindows(false);
+            secureDialog(window);
+        }
+        content.setOnApplyWindowInsetsListener((view, insets) -> {
+            Insets safe = insets.getInsetsIgnoringVisibility(WindowInsets.Type.displayCutout());
+            Insets keyboard = insets.getInsets(WindowInsets.Type.ime());
+            view.setPadding(safe.left, safe.top, safe.right, Math.max(safe.bottom, keyboard.bottom));
+            return insets;
+        });
+        dialog.show();
+        if (window != null) {
+            window.setLayout(MATCH, MATCH);
+            window.getDecorView().post(() -> hideSystemBars(window.getDecorView()));
+        }
+    }
+
+    private EditText secretField(Context context, String hint, AppLock.Type type) {
+        EditText field = input(context, hint, "");
+        field.setInputType(type == AppLock.Type.PIN
+                ? android.text.InputType.TYPE_CLASS_NUMBER | android.text.InputType.TYPE_NUMBER_VARIATION_PASSWORD
+                : android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        field.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(
+                type == AppLock.Type.PIN ? 12 : 128)});
+        field.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+        field.setSaveEnabled(false);
+        return field;
+    }
+
+    private String credentialLabel() {
+        return appLock.type() == AppLock.Type.PIN ? "PIN" : "password";
+    }
+
+    private void showLockScreen() {
+        if (lockScreen != null && lockScreen.isShowing()) return;
+        Dialog screen = new Dialog(this, dark ? android.R.style.Theme_Material_NoActionBar
+                : android.R.style.Theme_Material_Light_NoActionBar);
+        lockScreen = screen;
+        screen.setCancelable(false);
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
-        LinearLayout panel = column();
-        panel.setPadding(dp(22), dp(10), dp(22), dp(14));
-        scroll.addView(panel);
+        scroll.setBackgroundColor(background);
+        LinearLayout page = column();
+        page.setGravity(Gravity.CENTER);
+        page.setPadding(dp(24), dp(22), dp(24), dp(22));
+        scroll.addView(page, new ScrollView.LayoutParams(MATCH, WRAP));
+        LinearLayout card = column();
+        card.setPadding(dp(22), dp(24), dp(22), dp(18));
+        card.setBackground(glass(26, true));
+        int available = getResources().getDisplayMetrics().widthPixels - dp(68);
+        page.addView(card, new LinearLayout.LayoutParams(Math.min(dp(420), Math.max(dp(220), available)), WRAP));
+        TextView heading = label("Comic Manager is locked", 26, text, true);
+        heading.setAccessibilityHeading(true);
+        card.addView(heading);
+        gap(card, 9);
+        card.addView(label("Enter your " + credentialLabel() + " to open your library.", 15, muted, false));
+        gap(card, 12);
+        EditText secret = secretField(this, credentialLabel(), appLock.type());
+        card.addView(secret, new LinearLayout.LayoutParams(MATCH, WRAP));
+        gap(card, 10);
+        TextView error = label("", 14, signalColor(), true);
+        error.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        card.addView(error);
+        TextView unlock = button("Unlock", true, () -> {});
+        Runnable verify = () -> {
+            if (!appVisible || !screen.isShowing() || !unlock.isEnabled()) return;
+            String value = secret.getText().toString();
+            unlock.setEnabled(false);
+            unlock.setText("Checking…");
+            appLock.verify(value, result -> {
+                unlock.setEnabled(true);
+                unlock.setText("Unlock");
+                if (!appVisible || !screen.isShowing()) return;
+                if (result == null) finishUnlock(screen);
+                else error.setText(result);
+            });
+        };
+        unlock.setOnClickListener(view -> verify.run());
+        card.addView(unlock, new LinearLayout.LayoutParams(MATCH, WRAP));
+        secret.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_DONE);
+        secret.setOnEditorActionListener((view, action, event) -> {
+            if (action != android.view.inputmethod.EditorInfo.IME_ACTION_DONE) return false;
+            verify.run();
+            return true;
+        });
+        if (appLock.biometricsEnabled() && appLock.canUseBiometrics()) {
+            gap(card, 8);
+            card.addView(button("Unlock with fingerprint", false, () -> {
+                if (!appLock.authenticateBiometric(result -> {
+                    if (!appVisible || !screen.isShowing()) return;
+                    if (result == null) finishUnlock(screen);
+                    else error.setText(result);
+                })) error.setText("Fingerprint unlock is unavailable. Enter your " + credentialLabel() + ".");
+            }), new LinearLayout.LayoutParams(MATCH, WRAP));
+        }
+        showFullScreenDialog(screen, scroll);
+    }
 
-        panel.addView(label("Appearance", 18, text, true));
-        gap(panel, 8);
+    private void finishUnlock(Dialog screen) {
+        appLock.unlock();
+        lockScreen = null;
+        screen.dismiss();
+        while (!pendingUnlockedActions.isEmpty()) pendingUnlockedActions.removeFirst().run();
+    }
+
+    private void lockSettings(Runnable refresh) {
+        if (!appLock.enabled()) {
+            chooseCredential(refresh);
+            return;
+        }
+        String biometrics = appLock.biometricsEnabled() ? "Turn off fingerprint unlock" : "Enable fingerprint unlock";
+        dialog().setTitle("App lock")
+                .setItems(new String[]{"Change PIN or password", biometrics, "Turn off app lock"}, (d, action) ->
+                        requireCredential(() -> {
+                            switch (action) {
+                                case 0 -> chooseCredential(refresh);
+                                case 1 -> {
+                                    if (appLock.biometricsEnabled()) {
+                                        appLock.setBiometrics(false);
+                                        refresh.run();
+                                    } else if (!appLock.authenticateBiometric(result -> {
+                                        if (result == null) {
+                                            appLock.setBiometrics(true);
+                                            refresh.run();
+                                        } else if (appVisible) toast("Fingerprint unlock was not enabled.");
+                                    })) {
+                                        toast("Set up a supported fingerprint or strong biometric in Android Settings first.");
+                                    }
+                                }
+                                case 2 -> {
+                                    appLock.disable();
+                                    refresh.run();
+                                }
+                                default -> {}
+                            }
+                        }))
+                .setNegativeButton("Close", null).show();
+    }
+
+    private void requireCredential(Runnable authorized) {
+        AlertDialog.Builder builder = dialog().setTitle("Confirm current " + credentialLabel());
+        EditText secret = secretField(builder.getContext(), credentialLabel(), appLock.type());
+        LinearLayout form = column();
+        form.setPadding(dp(20), dp(12), dp(20), 0);
+        form.addView(secret);
+        AlertDialog prompt = builder.setView(form).setPositiveButton("Confirm", null)
+                .setNegativeButton("Cancel", null).show();
+        TextView confirm = prompt.getButton(AlertDialog.BUTTON_POSITIVE);
+        confirm.setOnClickListener(v -> {
+            if (appLock.locked()) return;
+            confirm.setEnabled(false);
+            confirm.setText("Checking…");
+            appLock.verify(secret.getText().toString(), result -> {
+                confirm.setEnabled(true);
+                confirm.setText("Confirm");
+                if (!prompt.isShowing() || appLock.locked()) return;
+                if (result != null) secret.setError(result);
+                else {
+                    prompt.dismiss();
+                    authorized.run();
+                }
+            });
+        });
+    }
+
+    private void chooseCredential(Runnable refresh) {
+        dialog().setTitle("Choose an app lock")
+                .setItems(new String[]{"PIN", "Password"}, (d, type) ->
+                        newCredential(type == 0 ? AppLock.Type.PIN : AppLock.Type.PASSWORD, refresh))
+                .setNegativeButton("Cancel", null).show();
+    }
+
+    private void newCredential(AppLock.Type type, Runnable refresh) {
+        String name = type == AppLock.Type.PIN ? "PIN" : "password";
+        AlertDialog.Builder builder = dialog().setTitle("Set " + name);
+        LinearLayout form = column();
+        form.setPadding(dp(20), dp(12), dp(20), dp(8));
+        EditText first = secretField(builder.getContext(), "New " + name, type);
+        EditText second = secretField(builder.getContext(), "Confirm " + name, type);
+        form.addView(first);
+        gap(form, 8);
+        form.addView(second);
+        AlertDialog prompt = builder.setView(form).setPositiveButton("Save", null)
+                .setNegativeButton("Cancel", null).show();
+        TextView save = prompt.getButton(AlertDialog.BUTTON_POSITIVE);
+        save.setOnClickListener(v -> {
+            String value = first.getText().toString();
+            String invalid = AppLock.validate(type, value);
+            if (invalid != null) {
+                first.setError(invalid);
+                return;
+            }
+            if (!value.equals(second.getText().toString())) {
+                second.setError("The entries don’t match.");
+                return;
+            }
+            save.setEnabled(false);
+            appLock.configure(type, value, result -> {
+                if (result == null && !appVisible) appLock.background();
+                if (!prompt.isShowing()) return;
+                save.setEnabled(true);
+                if (result != null) first.setError(result);
+                else {
+                    prompt.dismiss();
+                    if (settingsScreen != null && settingsScreen.getWindow() != null) {
+                        if (appLock.enabled()) secureDialog(settingsScreen.getWindow());
+                    }
+                    refresh.run();
+                    toast("App lock is on.");
+                }
+            });
+        });
+    }
+
+
+    private void settings() { settings(0); }
+
+    private void settings(int scrollPosition) {
+        if (settingsScreen != null && settingsScreen.isShowing()) return;
+        Dialog screen = new Dialog(this, dark ? android.R.style.Theme_Material_NoActionBar
+                : android.R.style.Theme_Material_Light_NoActionBar);
+        settingsScreen = screen;
+        screen.setOnDismissListener(d -> {
+            if (settingsScreen == d) settingsScreen = null;
+        });
+        LinearLayout surface = column();
+        surface.setBackground(amoled ? new ColorDrawable(Color.BLACK) : GlassSurface.backdrop(dark));
+        LinearLayout toolbar = line();
+        toolbar.setPadding(dp(18), dp(10), dp(18), dp(12));
+        ImageButton back = iconButton(R.drawable.ic_chevron_down, "Back from Settings", screen::dismiss);
+        back.setRotation(90f);
+        toolbar.addView(back, new LinearLayout.LayoutParams(dp(48), dp(48)));
+        TextView heading = label("Settings", 29, text, true);
+        heading.setAccessibilityHeading(true);
+        heading.setPadding(dp(14), 0, 0, 0);
+        toolbar.addView(heading, new LinearLayout.LayoutParams(0, WRAP, 1));
+        surface.addView(toolbar, new LinearLayout.LayoutParams(MATCH, WRAP));
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        scroll.setClipToPadding(false);
+        LinearLayout panel = column();
+        panel.setPadding(dp(22), dp(6), dp(22), dp(24));
+        scroll.addView(panel);
+        surface.addView(scroll, new LinearLayout.LayoutParams(MATCH, 0, 1));
+
+        settingsHeading(panel, "Privacy");
+        LinearLayout security = line();
+        security.setPadding(dp(14), dp(12), dp(12), dp(12));
+        security.setBackground(glassRipple(22, false));
+        LinearLayout securityCopy = column();
+        securityCopy.addView(label("App lock", 17, text, true));
+        gap(securityCopy, 5);
+        TextView lockState = label("", 14, muted, false);
+        securityCopy.addView(lockState);
+        security.addView(securityCopy, new LinearLayout.LayoutParams(0, WRAP, 1));
+        Runnable refreshLock = () -> {
+            lockState.setText(!appLock.enabled() ? "Off · Set a PIN or password"
+                    : (appLock.type() == AppLock.Type.PIN ? "PIN enabled" : "Password enabled")
+                    + (appLock.biometricsEnabled() ? " · Fingerprint unlock on" : ""));
+            Window window = screen.getWindow();
+            if (window != null) {
+                if (appLock.enabled()) secureDialog(window);
+                else window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
+            }
+        };
+        ImageButton lockArrow = iconButton(R.drawable.ic_chevron_down, "Configure app lock",
+                () -> lockSettings(refreshLock));
+        lockArrow.setRotation(-90f);
+        security.addView(lockArrow, new LinearLayout.LayoutParams(dp(48), dp(48)));
+        security.setOnClickListener(v -> lockSettings(refreshLock));
+        panel.addView(security, new LinearLayout.LayoutParams(MATCH, WRAP));
+        refreshLock.run();
+
+        gap(panel, 23);
+        settingsHeading(panel, "Appearance");
         RadioGroup themes = new RadioGroup(this);
         themes.setOrientation(LinearLayout.VERTICAL);
-        themes.setPadding(dp(10), dp(4), dp(10), dp(4));
+        themes.setPadding(dp(12), dp(5), dp(12), dp(5));
         themes.setBackground(glass(22, false));
         String[] choices = {"Follow device", "Light theme", "Dark theme", "AMOLED"};
         int[] ids = new int[choices.length];
@@ -1318,16 +1693,20 @@ public final class MainActivity extends Activity {
         themes.check(ids[themeChoice()]);
         panel.addView(themes, new LinearLayout.LayoutParams(MATCH, WRAP));
 
-        gap(panel, 19);
-        panel.addView(label("Reader", 18, text, true));
-        gap(panel, 8);
-        settingSwitch(panel, "Show page indicator", "Display your page number while reading.", "pageIndicator", true);
-        settingSwitch(panel, "Keep screen awake", "Prevent the screen from dimming while a comic is open.", "readerAwake", false);
-        settingSwitch(panel, "Resume reading", "Reopen comics at your last-read page.", "readerResume", true);
-        settingSwitch(panel, "Double-tap to zoom", "Use two quick taps to zoom in or out.", "readerDoubleTap", true);
-
-        AlertDialog settings = dialog().setTitle("Settings").setView(scroll)
-                .setPositiveButton("Done", null).show();
+        gap(panel, 23);
+        settingsHeading(panel, "Reader");
+        settingToggle(panel, "Show page indicator", "Display your page number while reading.", "pageIndicator", true);
+        settingToggle(panel, "Keep screen awake", "Prevent the screen from dimming while a comic is open.", "readerAwake", false);
+        settingToggle(panel, "Resume reading", "Reopen comics at your last-read page.", "readerResume", true);
+        settingToggle(panel, "Double-tap to zoom", "Use two quick taps to zoom in or out.", "readerDoubleTap", true);
+        settingToggle(panel, "Right-to-left by default", "Swipe right for the next manga page.", "defaultRtl", false);
+        if (reader == null) {
+            gap(panel, 23);
+            settingsHeading(panel, "Storage");
+            panel.addView(button("Backup and restore", false, this::backupMenu), new LinearLayout.LayoutParams(MATCH, WRAP));
+        }
+        showFullScreenDialog(screen, surface);
+        if (scrollPosition > 0) scroll.post(() -> scroll.scrollTo(0, scrollPosition));
         themes.setOnCheckedChangeListener((group, checkedId) -> {
             int theme = checkedId == ids[1] ? 1 : checkedId == ids[2] ? 2 : checkedId == ids[3] ? 3 : 0;
             store.prefs.edit().putInt("theme", theme).apply();
@@ -1339,45 +1718,392 @@ public final class MainActivity extends Activity {
                 rememberShelfPosition();
                 showHome();
             }
-            settings.dismiss();
-            settings();
+            int offset = scroll.getScrollY();
+            settingsScreen = null;
+            screen.dismiss();
+            settings(offset);
         });
+    }
+
+    private void settingsHeading(LinearLayout panel, String title) {
+        TextView heading = label(title, 17, accent, true);
+        heading.setAccessibilityHeading(true);
+        panel.addView(heading);
+        gap(panel, 8);
     }
     private ColorStateList settingTint() {
         return new ColorStateList(new int[][]{new int[]{android.R.attr.state_checked}, new int[0]},
                 new int[]{accent, muted});
     }
 
-    private void settingSwitch(LinearLayout panel, String title, String detail, String key, boolean defaultValue) {
-        LinearLayout card = column();
-        card.setPadding(dp(14), dp(6), dp(14), dp(12));
-        card.setBackground(glass(18, false));
-        Switch toggle = new Switch(new ContextThemeWrapper(this,
-                dark ? R.style.PanelDialogDark : R.style.PanelDialogLight));
-        toggle.setText(title);
-        toggle.setTextColor(text);
-        toggle.setTextSize(15);
-        toggle.setChecked(store.prefs.getBoolean(key, defaultValue));
-        toggle.setMinHeight(dp(48));
-        toggle.setThumbTintList(settingTint());
-        card.addView(toggle, new LinearLayout.LayoutParams(MATCH, WRAP));
-        TextView description = label(detail, 13, muted, false);
-        card.addView(description, new LinearLayout.LayoutParams(MATCH, WRAP));
-        panel.addView(card, new LinearLayout.LayoutParams(MATCH, WRAP));
-        gap(panel, 8);
-        description.setOnClickListener(view -> toggle.toggle());
-        toggle.setOnCheckedChangeListener((button, checked) -> {
+    private void settingToggle(LinearLayout panel, String title, String detail, String key, boolean defaultValue) {
+        LinearLayout card = line();
+        card.setPadding(dp(16), dp(12), dp(12), dp(12));
+        card.setMinimumHeight(dp(68));
+        card.setFocusable(true);
+        card.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
+        card.setContentDescription(title + ". " + detail);
+        card.setAccessibilityDelegate(new View.AccessibilityDelegate() {
+            @Override public void onInitializeAccessibilityNodeInfo(
+                    View host, android.view.accessibility.AccessibilityNodeInfo info) {
+                super.onInitializeAccessibilityNodeInfo(host, info);
+                info.setClassName(Switch.class.getName());
+                info.setCheckable(true);
+                info.setChecked(store.prefs.getBoolean(key, defaultValue));
+            }
+        });
+        LinearLayout copy = column();
+        copy.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+        copy.addView(label(title, 15, text, true));
+        gap(copy, 5);
+        copy.addView(label(detail, 13, muted, false));
+        card.addView(copy, new LinearLayout.LayoutParams(0, WRAP, 1));
+        TextView state = label("", 13, text, true);
+        state.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        state.setGravity(Gravity.CENTER);
+        state.setMinimumHeight(dp(30));
+        LinearLayout.LayoutParams stateParams = new LinearLayout.LayoutParams(dp(48), WRAP);
+        stateParams.setMarginStart(dp(12));
+        card.addView(state, stateParams);
+        LinearLayout.LayoutParams cardParams = new LinearLayout.LayoutParams(MATCH, WRAP);
+        cardParams.bottomMargin = dp(8);
+        panel.addView(card, cardParams);
+        Runnable updateTile = () -> {
+            boolean checked = store.prefs.getBoolean(key, defaultValue);
+            state.setText(checked ? "On" : "Off");
+            state.setTextColor(checked ? onAccent : muted);
+            state.setBackground(checked ? shape(accent, 0, 10) : glass(10, true));
+        };
+        card.setBackground(glassRipple(20, false));
+        updateTile.run();
+        card.setOnClickListener(view -> {
+            boolean checked = !store.prefs.getBoolean(key, defaultValue);
             store.prefs.edit().putBoolean(key, checked).apply();
+            updateTile.run();
             if (reader == null) return;
             switch (key) {
                 case "pageIndicator" -> updatePageBadge(reader.page());
                 case "readerAwake" -> reader.setKeepScreenOn(checked);
                 case "readerDoubleTap" -> reader.setDoubleTapZoom(checked);
+                case "defaultRtl" -> { if (openedReadingKey != null) reader.setRtl(reading.rtl(openedReadingKey)); }
                 default -> { }
             }
         });
     }
+    private record LibraryComic(LibraryStore.Library library, LibraryStore.Comic comic) {
+        String key() { return LibraryStore.key(comic.uri()); }
+    }
+
+    private void collectComics(java.util.function.Consumer<List<LibraryComic>> ready) {
+        List<LibraryStore.Library> libraries = new ArrayList<>();
+        Map<String, List<LibraryStore.Comic>> cached = new HashMap<>();
+        for (LibraryStore.Library library : store.libraries) {
+            LibraryStore.Shelf shelf = shelfCache.get(library.id);
+            if (shelf != null && !shelf.unavailable()) cached.put(library.id, new ArrayList<>(shelf.comics()));
+            LibraryStore.Library snapshot = new LibraryStore.Library(library.id, library.name, library.folder);
+            snapshot.extra.addAll(library.extra);
+            snapshot.hidden.addAll(library.hidden);
+            snapshot.order.addAll(library.order);
+            libraries.add(snapshot);
+        }
+        scanWorker.execute(() -> {
+            List<LibraryComic> entries = new ArrayList<>();
+            for (LibraryStore.Library library : libraries) {
+                List<LibraryStore.Comic> matches = cached.get(library.id);
+                if (matches == null) matches = store.scan(library).comics();
+                for (LibraryStore.Comic comic : matches) {
+                    entries.add(new LibraryComic(library, comic));
+                }
+            }
+            runOnUiThread(() -> {
+                if (!isFinishing() && !isDestroyed()) ready.accept(entries);
+            });
+        });
+    }
+
+    private void searchLibraries() {
+        AlertDialog.Builder builder = dialog().setTitle("Search libraries");
+        LinearLayout panel = column();
+        panel.setPadding(dp(16), 0, dp(16), dp(8));
+        EditText query = input(builder.getContext(), "Comic title", "");
+        query.setSingleLine(true);
+        android.widget.Spinner filter = new android.widget.Spinner(builder.getContext());
+        ArrayAdapter<String> filters = new ArrayAdapter<>(builder.getContext(), android.R.layout.simple_spinner_item,
+                new String[]{"All comics", "Unread", "In progress", "Finished"});
+        filters.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        filter.setAdapter(filters);
+        panel.addView(query);
+        panel.addView(filter);
+        TextView status = label("Scanning libraries…", 14, muted, false);
+        panel.addView(status);
+        ListView results = new ListView(builder.getContext());
+        panel.addView(results, new LinearLayout.LayoutParams(MATCH, dp(310)));
+        List<LibraryComic> all = new ArrayList<>();
+        List<LibraryComic> visible = new ArrayList<>();
+        BaseAdapter labels = new BaseAdapter() {
+            @Override public int getCount() { return visible.size(); }
+            @Override public LibraryComic getItem(int position) { return visible.get(position); }
+            @Override public long getItemId(int position) { return position; }
+            @Override public View getView(int position, View recycled, ViewGroup parent) {
+                LibraryComic entry = getItem(position);
+                LinearLayout row = column();
+                row.setPadding(dp(12), dp(9), dp(12), dp(9));
+                ExpandableTitle heading = new ExpandableTitle(16, text, 2);
+                heading.setText(entry.comic().title());
+                row.addView(heading, new LinearLayout.LayoutParams(MATCH, WRAP));
+                gap(row, 5);
+                row.addView(label(entry.library().name + " · " + readingStatus(entry.key()), 13, muted, false));
+                return row;
+            }
+        };
+        results.setAdapter(labels);
+        AlertDialog alert = builder.setView(panel).setNegativeButton("Close", null).show();
+        Runnable refresh = () -> {
+            String needle = query.getText().toString().trim().toLowerCase(Locale.ROOT);
+            int selected = filter.getSelectedItemPosition();
+            visible.clear();
+            for (LibraryComic entry : all) {
+                String key = entry.key();
+                boolean finished = reading.finished(key);
+                boolean started = reading.total(key) > 0 || reading.page(key) > 0;
+                if (!entry.comic().title().toLowerCase(Locale.ROOT).contains(needle) ||
+                        selected == 1 && (started || finished) || selected == 2 && (!started || finished) ||
+                        selected == 3 && !finished) continue;
+                visible.add(entry);
+            }
+            labels.notifyDataSetChanged();
+            status.setText(visible.isEmpty() ? "No matching comics" : visible.size() + " comics");
+        };
+        query.addTextChangedListener(new android.text.TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) { refresh.run(); }
+            @Override public void afterTextChanged(android.text.Editable s) {}
+        });
+        filter.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
+                if (!all.isEmpty()) refresh.run();
+            }
+            @Override public void onNothingSelected(AdapterView<?> parent) {}
+        });
+        results.setOnItemClickListener((parent, view, position, id) -> {
+            LibraryComic entry = visible.get(position);
+            LibraryStore.Library library = byId(entry.library().id);
+            if (library == null) return;
+            alert.dismiss();
+            rememberShelfPosition();
+            cancelScan();
+            active = library;
+            comics = new ArrayList<>();
+            for (LibraryComic item : all) if (item.library().id.equals(library.id)) comics.add(item.comic());
+            store.prefs.edit().putString("library", library.id).apply();
+            openComic(entry.comic());
+        });
+        collectComics(entries -> {
+            if (!alert.isShowing()) return;
+            all.addAll(entries);
+            refresh.run();
+        });
+    }
+
+    private String readingStatus(String key) {
+        if (reading.finished(key)) return "Finished";
+        int count = reading.total(key);
+        if (count > 0) return "Page " + Math.min(count, reading.page(key) + 1) + " of " + count;
+        int previousPage = reading.page(key);
+        return previousPage > 0 ? "Page " + (previousPage + 1) : "Unread";
+    }
+
+    private void continueShelf() {
+        List<LibraryStore.Comic> recent = new ArrayList<>();
+        for (LibraryStore.Comic comic : comics) {
+            if (reading.recent(LibraryStore.key(comic.uri())) > 0) recent.add(comic);
+        }
+        if (recent.isEmpty()) return;
+        recent.sort(Comparator.comparingLong((LibraryStore.Comic comic) ->
+                reading.recent(LibraryStore.key(comic.uri()))).reversed());
+        gap(root, 16);
+        root.addView(label("Continue reading", 20, text, true));
+        for (LibraryStore.Comic comic : recent.subList(0, Math.min(3, recent.size()))) {
+            String key = LibraryStore.key(comic.uri());
+            gap(root, 8);
+            LinearLayout card = column();
+            card.setPadding(dp(12), 0, dp(12), dp(10));
+            card.setBackground(glass(18, false));
+            ExpandableTitle title = new ExpandableTitle(16, text, 2);
+            title.setText(comic.title());
+            card.setPadding(dp(14), dp(12), dp(14), dp(10));
+            card.setBackground(glassRipple(20, false));
+            card.setOnClickListener(view -> {
+                rememberShelfPosition();
+                openComic(comic, true);
+            });
+            card.addView(title, new LinearLayout.LayoutParams(MATCH, WRAP));
+            TextView state = label(readingStatus(key), 13, muted, false);
+            state.setPadding(0, dp(4), 0, dp(5));
+            card.addView(state);
+            ProgressBar progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+            int total = Math.max(1, reading.total(key));
+            progress.setMax(total);
+            progress.setProgress(reading.finished(key) ? total : Math.min(total, reading.page(key) + 1));
+            progress.setProgressTintList(ColorStateList.valueOf(signalColor()));
+            card.addView(progress, new LinearLayout.LayoutParams(MATCH, dp(8)));
+            root.addView(card, new LinearLayout.LayoutParams(MATCH, WRAP));
+        }
+    }
+
+    private Map<String, List<LibraryStore.Comic>> seriesGroups() {
+        Map<String, List<LibraryStore.Comic>> groups = new LinkedHashMap<>();
+        if (active == null) return groups;
+        for (LibraryStore.Comic comic : comics) {
+            String title = active.series.get(LibraryStore.key(comic.uri()));
+            if (title != null && !title.isBlank()) groups.computeIfAbsent(title, ignored -> new ArrayList<>()).add(comic);
+        }
+        return groups;
+    }
+
+    private void showSeries() {
+        Map<String, List<LibraryStore.Comic>> groups = seriesGroups();
+        List<String> names = new ArrayList<>(groups.keySet());
+        names.add("Create or edit a series");
+        String[] entries = names.stream().map(name -> groups.containsKey(name)
+                ? name + " · " + groups.get(name).size() + " volumes" : name).toArray(String[]::new);
+        dialog().setTitle("Series").setItems(entries, (d, index) -> {
+            if (index == groups.size()) {
+                editSeries();
+                return;
+            }
+            List<LibraryStore.Comic> volumes = groups.get(names.get(index));
+            dialog().setTitle(names.get(index)).setItems(volumes.stream().map(LibraryStore.Comic::title)
+                    .toArray(String[]::new), (v, number) -> openShelfComic(comics.indexOf(volumes.get(number))))
+                    .setPositiveButton("Edit series", (v, ignored) -> chooseSeriesVolumes(names.get(index)))
+                    .setNegativeButton("Close", null).show();
+        }).setNegativeButton("Close", null).show();
+    }
+
+    private void editSeries() {
+        AlertDialog.Builder builder = dialog().setTitle("Series name");
+        EditText name = input(builder.getContext(), "Series name", "");
+        builder.setView(name).setPositiveButton("Choose volumes", (d, which) -> {
+            String title = name.getText().toString().trim();
+            if (title.isEmpty()) toast("Enter a series name.");
+            else chooseSeriesVolumes(title);
+        }).setNegativeButton("Cancel", null).show();
+    }
+
+    private void chooseSeriesVolumes(String name) {
+        LibraryStore.Library library = active;
+        List<LibraryStore.Comic> entries = new ArrayList<>(comics);
+        boolean[] checked = new boolean[entries.size()];
+        for (int i = 0; i < entries.size(); i++) {
+            checked[i] = name.equals(library.series.get(LibraryStore.key(entries.get(i).uri())));
+        }
+        dialog().setTitle(name + " · Volumes")
+                .setMultiChoiceItems(entries.stream().map(LibraryStore.Comic::title).toArray(String[]::new),
+                        checked, (d, index, selected) -> checked[index] = selected)
+                .setPositiveButton("Save", (d, which) -> {
+                    Map<String, String> previousGroups = new LinkedHashMap<>(library.series);
+                    for (int i = 0; i < entries.size(); i++) {
+                        String key = LibraryStore.key(entries.get(i).uri());
+                        if (checked[i]) library.series.put(key, name);
+                        else if (name.equals(library.series.get(key))) library.series.remove(key);
+                    }
+                    if (!save()) {
+                        library.series.clear();
+                        library.series.putAll(previousGroups);
+                    }
+                }).setNegativeButton("Cancel", null).show();
+    }
+
+    private LibraryStore.Comic nextVolume(LibraryStore.Comic comic) {
+        if (active == null) return null;
+        String series = active.series.get(LibraryStore.key(comic.uri()));
+        if (series == null) return null;
+        List<LibraryStore.Comic> volumes = seriesGroups().get(series);
+        if (volumes == null) return null;
+        for (int i = 0; i + 1 < volumes.size(); i++) {
+            if (LibraryStore.key(volumes.get(i).uri()).equals(LibraryStore.key(comic.uri()))) return volumes.get(i + 1);
+        }
+        return null;
+    }
+
+    private void backupMenu() {
+        dialog().setTitle("Backup and restore").setItems(new String[]{"Export backup", "Restore from backup"},
+                (d, index) -> pickBackup(index == 0)).setNegativeButton("Close", null).show();
+    }
+
+    private void pickBackup(boolean export) {
+        Intent picker = new Intent(export ? Intent.ACTION_CREATE_DOCUMENT : Intent.ACTION_OPEN_DOCUMENT);
+        picker.setType(export ? "application/json" : "*/*");
+        picker.addCategory(Intent.CATEGORY_OPENABLE);
+        picker.putExtra(Intent.EXTRA_LOCAL_ONLY, true);
+        if (export) picker.putExtra(Intent.EXTRA_TITLE, "comic-manager-backup.json");
+        try {
+            startActivityForResult(picker, export ? EXPORT_BACKUP : IMPORT_BACKUP);
+        } catch (ActivityNotFoundException unavailable) {
+            toast("Android file picker is unavailable.");
+        }
+    }
+    private void backupResult(int request, Uri file) {
+        try {
+            if (request == EXPORT_BACKUP) {
+                JSONObject backup = new JSONObject().put("version", 1).put("libraries", store.encode())
+                        .put("reading", reading.exportState());
+                try (java.io.OutputStream output = getContentResolver().openOutputStream(file, "wt")) {
+                    if (output == null) throw new java.io.IOException("The file could not be opened");
+                    output.write(backup.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                }
+                toast("Backup exported.");
+                return;
+            }
+            java.io.ByteArrayOutputStream data = new java.io.ByteArrayOutputStream();
+            try (java.io.InputStream input = getContentResolver().openInputStream(file)) {
+                if (input == null) throw new java.io.IOException("The file could not be opened");
+                byte[] block = new byte[8192];
+                int count;
+                while ((count = input.read(block)) != -1) {
+                    if (data.size() + count > 12 * 1024 * 1024) throw new java.io.IOException("Backup is too large");
+                    data.write(block, 0, count);
+                }
+            }
+            JSONObject backup = new JSONObject(data.toString("UTF-8"));
+            if (backup.getInt("version") != 1) throw new java.io.IOException("Unsupported backup version");
+            List<LibraryStore.Library> restored = LibraryStore.decode(backup.getJSONArray("libraries"));
+            JSONObject savedReading = backup.getJSONObject("reading");
+            dialog().setTitle("Restore backup?")
+                    .setMessage("Libraries from this backup will be added or updated. Reconnect folders through Manage → Change storage folder if Android needs access.")
+                    .setPositiveButton("Restore", (d, which) -> restoreBackup(restored, savedReading))
+                    .setNegativeButton("Cancel", null).show();
+        } catch (Exception error) {
+            toast("Could not " + (request == EXPORT_BACKUP ? "export the backup." : "read this backup."));
+        }
+    }
+
+    private void restoreBackup(List<LibraryStore.Library> restored, JSONObject state) {
+        List<LibraryStore.Library> previousLibraries = new ArrayList<>(store.libraries);
+        for (LibraryStore.Library library : restored) {
+            LibraryStore.Library existing = byId(library.id);
+            if (existing != null) store.libraries.set(store.libraries.indexOf(existing), library);
+            else store.libraries.add(library);
+        }
+        if (!save()) {
+            store.libraries.clear();
+            store.libraries.addAll(previousLibraries);
+            return;
+        }
+        reading.importState(state);
+        shelfCache.evictAll();
+        store.prefs.edit().putBoolean("welcomed", true).apply();
+        if (!restored.isEmpty()) selectLibrary(restored.get(0));
+        else showHome();
+        toast("Backup restored.");
+    }
+
+
     private void openComic(LibraryStore.Comic comic) {
+        openComic(comic, false);
+    }
+
+    private void openComic(LibraryStore.Comic comic, boolean resume) {
         if (reader != null || isOpening) return;
         isOpening = true;
         flow = null;
@@ -1412,67 +2138,84 @@ public final class MainActivity extends Activity {
                 isOpening = false;
                 if (loaded == null) {
                     showHome();
-                    dialog().setTitle("Couldn’t open comic").setMessage(
+                    whenUnlocked(() -> dialog().setTitle("Couldn’t open comic").setMessage(
                             TextUtils.isEmpty(message) ? "The comic could not be decoded." : message)
-                            .setPositiveButton("OK", null).show();
-                } else showReader(comic, loaded);
+                            .setPositiveButton("OK", null).show());
+                } else showReader(comic, loaded, resume);
             });
         });
     }
 
-    private void showReader(LibraryStore.Comic comic, ComicSource source) {
+    private void showReader(LibraryStore.Comic comic, ComicSource source, boolean resume) {
         systemBars();
         FrameLayout frame = new FrameLayout(this);
         frame.setBackgroundColor(Color.BLACK);
-        String progressKey = "page:" + LibraryStore.key(comic.uri());
-        int initialPage = store.prefs.getBoolean("readerResume", true) ? store.prefs.getInt(progressKey, 0) : 0;
+        String key = LibraryStore.key(comic.uri());
+        int initialPage = resume || store.prefs.getBoolean("readerResume", true)
+                ? Math.min(source.pages.size() - 1, Math.max(0, reading.page(key))) : 0;
         totalPages = source.pages.size();
+        openedReadingKey = key;
+        reading.progress(key, Math.min(totalPages - 1, reading.page(key)), totalPages, true, false);
+        LibraryStore.Comic nextInSeries = nextVolume(comic);
 
         reader = new ReaderView(this, source, readerWorker, initialPage, new ReaderView.Listener() {
             @Override public void pageChanged(int page) {
                 updatePageBadge(page);
-                store.prefs.edit().putInt(progressKey, page).apply();
+                reading.progress(key, page, totalPages, false, page + 1 == totalPages);
             }
 
             @Override public void toggleControls() {
                 readerControls.setVisibility(readerControls.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE);
             }
         });
+        reader.setRtl(reading.rtl(key));
         reader.setKeepScreenOn(store.prefs.getBoolean("readerAwake", false));
         reader.setDoubleTapZoom(store.prefs.getBoolean("readerDoubleTap", true));
         frame.addView(reader, new FrameLayout.LayoutParams(MATCH, MATCH));
 
         LinearLayout controls = line();
         controls.setPadding(dp(12), dp(12), dp(12), dp(12));
-        controls.setBackground(new GlassSurface(dp(26), 0xf8533955, 0xf32b2031, 0xc3f5d7ef, 0x55855f82));
+        controls.setBackground(glass(26, true));
         TextView back = readerButton("‹", "Back to library", this::closeReader);
         controls.addView(back, new LinearLayout.LayoutParams(dp(48), dp(48)));
-        TextView title = label(comic.title(), 15, 0xfff3faf5, true);
-        title.setMaxLines(1);
-        title.setEllipsize(TextUtils.TruncateAt.END);
+        ExpandableTitle title = new ExpandableTitle(15, text, 1);
+        title.setText(comic.title());
         LinearLayout.LayoutParams titleParams = new LinearLayout.LayoutParams(0, WRAP, 1);
         titleParams.leftMargin = dp(12);
         controls.addView(title, titleParams);
-        controls.addView(readerButton("Settings", "Reader settings", this::settings));
+        controls.addView(readerButton("Pages", "Page picker", () -> pagePicker(source, key)));
+        controls.addView(readerButton("⋯", "Reader options", () -> readerOptions(source, key)));
         FrameLayout.LayoutParams toolbar = new FrameLayout.LayoutParams(MATCH, WRAP, Gravity.TOP);
         toolbar.setMargins(dp(12), dp(8), dp(12), 0);
         frame.addView(controls, toolbar);
         readerControls = controls;
         readerControls.setVisibility(View.GONE);
 
-        pageBadge = label("", 12, 0xffeff9f3, true);
+        pageBadge = label("", 12, text, true);
         pageBadge.setGravity(Gravity.CENTER);
         pageBadge.setPadding(dp(12), dp(7), dp(12), dp(7));
-        pageBadge.setBackground(new GlassSurface(dp(22), 0xf1604560, 0xed2a2032, 0xbaf6d4ee, 0x66896181));
+        pageBadge.setBackground(glass(22, true));
         FrameLayout.LayoutParams badge = new FrameLayout.LayoutParams(WRAP, WRAP, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
         badge.bottomMargin = dp(19);
         frame.addView(pageBadge, badge);
+        nextVolumeButton = nextInSeries == null ? null : readerButton("Next volume", "Open next volume", () -> {
+            reading.progress(key, reader.page(), totalPages, false, true);
+            closeReader();
+            openComic(nextInSeries);
+        });
+        FrameLayout.LayoutParams nextParams = new FrameLayout.LayoutParams(WRAP, WRAP,
+                Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        if (nextVolumeButton != null) frame.addView(nextVolumeButton, nextParams);
         frame.setOnApplyWindowInsetsListener((view, insets) -> {
             android.graphics.Insets safe = insets.getInsetsIgnoringVisibility(
                     WindowInsets.Type.displayCutout());
             controls.setPadding(dp(12) + safe.left, dp(12) + safe.top,
                     dp(12) + safe.right, dp(12));
             int bottomMargin = dp(19) + safe.bottom;
+            if (nextVolumeButton != null && nextParams.bottomMargin != bottomMargin + dp(48)) {
+                nextParams.bottomMargin = bottomMargin + dp(48);
+                nextVolumeButton.setLayoutParams(nextParams);
+            }
             if (badge.bottomMargin != bottomMargin) {
                 badge.bottomMargin = bottomMargin;
                 pageBadge.setLayoutParams(badge);
@@ -1483,14 +2226,62 @@ public final class MainActivity extends Activity {
         setContentView(frame);
     }
 
+    private void pagePicker(ComicSource source, String key) {
+        AlertDialog.Builder builder = dialog().setTitle("Jump to page");
+        PagePicker picker = new PagePicker(builder.getContext(), source, readerWorker, reading.bookmarks(key));
+        AlertDialog alert = builder.setAdapter(picker, (d, page) -> reader.jumpTo(page))
+                .setNegativeButton("Close", null).create();
+        alert.setOnDismissListener(d -> picker.close());
+        alert.show();
+        alert.getListView().setSelection(reader.page());
+    }
+
+    private void readerOptions(ComicSource source, String key) {
+        int page = reader.page();
+        boolean marked = reading.bookmarks(key).contains(page);
+        String[] options = {marked ? "Remove bookmark" : "Bookmark this page", "Bookmarks", "Reading mode",
+                "Mark finished", "Settings"};
+        dialog().setTitle("Reader options").setItems(options, (d, index) -> {
+            switch (index) {
+                case 0 -> toast(reading.toggleBookmark(key, page) ? "Page bookmarked." : "Bookmark removed.");
+                case 1 -> {
+                    List<Integer> marks = new ArrayList<>(reading.bookmarks(key));
+                    marks.removeIf(number -> number >= source.pages.size());
+                    if (marks.isEmpty()) toast("No bookmarks yet.");
+                    else dialog().setTitle("Bookmarks").setItems(marks.stream().map(number -> "Page " + (number + 1))
+                            .toArray(String[]::new), (b, which) -> reader.jumpTo(marks.get(which)))
+                            .setNegativeButton("Close", null).show();
+                }
+                case 2 -> {
+                    String modeKey = "mode:" + key;
+                    int selected = !store.prefs.contains(modeKey) ? 0 : reading.rtl(key) ? 2 : 1;
+                    dialog().setTitle("Reading mode")
+                            .setSingleChoiceItems(new String[]{"Use default", "Vertical scrolling", "Right-to-left pages"},
+                                    selected, (choice, mode) -> {
+                                        SharedPreferences.Editor edit = store.prefs.edit();
+                                        if (mode == 0) edit.remove(modeKey);
+                                        else edit.putBoolean(modeKey, mode == 2);
+                                        edit.apply();
+                                        reader.setRtl(reading.rtl(key));
+                                        choice.dismiss();
+                                    }).setNegativeButton("Cancel", null).show();
+                }
+                case 3 -> {
+                    reading.progress(key, reader.page(), totalPages, false, true);
+                    toast("Marked as finished.");
+                }
+                case 4 -> settings();
+                default -> {}
+            }
+        }).setNegativeButton("Close", null).show();
+    }
+
     private TextView readerButton(String name, String description, Runnable action) {
-        TextView button = label(name, 14, 0xfff3faf5, true);
+        TextView button = label(name, 14, accent, true);
         button.setGravity(Gravity.CENTER);
         button.setMinHeight(dp(48));
         button.setPadding(dp(12), 0, dp(12), 0);
-        button.setBackground(new RippleDrawable(ColorStateList.valueOf(0x33ffffff),
-                new GlassSurface(dp(18), 0x9f9d779d, 0x736a4c68, 0x95f9dcef, 0x50a87da1),
-                shape(Color.WHITE, 0, 18)));
+        button.setBackground(glassRipple(22, false));
         button.setContentDescription(description);
         button.setOnClickListener(view -> action.run());
         return button;
@@ -1498,6 +2289,7 @@ public final class MainActivity extends Activity {
 
     private void updatePageBadge(int page) {
         if (pageBadge == null) return;
+        if (nextVolumeButton != null) nextVolumeButton.setVisibility(page + 1 == totalPages ? View.VISIBLE : View.GONE);
         boolean enabled = store.prefs.getBoolean("pageIndicator", true);
         pageBadge.setVisibility(enabled ? View.VISIBLE : View.GONE);
         pageBadge.setText((page + 1) + " / " + totalPages);
@@ -1512,6 +2304,8 @@ public final class MainActivity extends Activity {
         reader = null;
         readerControls = null;
         pageBadge = null;
+        nextVolumeButton = null;
+        openedReadingKey = null;
         showHome();
     }
 
@@ -1521,11 +2315,16 @@ public final class MainActivity extends Activity {
 
     @SuppressWarnings("deprecation")
     @Override public void onBackPressed() {
+        if (appLock != null && appLock.locked()) return;
         if (reader != null || isOpening) closeReader();
         else super.onBackPressed();
     }
 
     @Override protected void onDestroy() {
+        if (appLock != null) appLock.close();
+        if (lockScreen != null) lockScreen.dismiss();
+        if (settingsScreen != null) settingsScreen.dismiss();
+        pendingUnlockedActions.clear();
         readerToken++;
         if (isOpening && opening != null) opening.cancel(true);
         if (reader != null) reader.release();

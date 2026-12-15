@@ -59,7 +59,9 @@ final class ReaderView extends View {
     private float y;
     private float zoom = 1;
     private int current;
-    private int initialPage;
+    private final int initialPage;
+    private boolean rtl;
+    private float downX, downY;
     private boolean scalingGesture;
     private boolean doubleTapZoom = true;
     private boolean rendering;
@@ -102,12 +104,12 @@ final class ReaderView extends View {
             }
 
             @Override public boolean onScroll(MotionEvent start, MotionEvent end, float dx, float dy) {
-                if (!scalingGesture) move(x + dx, y + dy);
+                if (!scalingGesture && (!rtl || zoom > 1.01f)) move(x + dx, y + dy);
                 return true;
             }
 
             @Override public boolean onFling(MotionEvent start, MotionEvent end, float vx, float vy) {
-                if (!scalingGesture) {
+                if (!rtl && !scalingGesture) {
                     fling.fling(Math.round(x), Math.round(y), (int) -vx, (int) -vy, 0,
                             (int) maxX(), 0, (int) maxY());
                     postInvalidateOnAnimation();
@@ -128,6 +130,31 @@ final class ReaderView extends View {
     }
 
     int page() { return current; }
+
+    void setRtl(boolean enabled) {
+        if (rtl == enabled) return;
+        rtl = enabled;
+        if (getWidth() > 0) jumpTo(current);
+    }
+
+    void jumpTo(int page) {
+        int target = Math.max(0, Math.min(source.pages.size() - 1, page));
+        fling.forceFinished(true);
+        forward = target >= current;
+        zoom = 1;
+        x = 0;
+        y = rtl ? 0 : Math.min(maxY(), boundaries[target] * zoom);
+        setPage(target);
+        requestPages();
+        invalidate();
+    }
+
+    private void setPage(int page) {
+        if (page != current) {
+            current = page;
+            listener.pageChanged(current);
+        }
+    }
     void setDoubleTapZoom(boolean enabled) { doubleTapZoom = enabled; }
 
     @Override protected void onSizeChanged(int width, int height, int oldWidth, int oldHeight) {
@@ -144,12 +171,21 @@ final class ReaderView extends View {
             boundaries[i + 1] = boundaries[i] + width * (image.height() / (float) image.width()) + 5 * density;
         }
         fling.forceFinished(true);
-        move(x, (boundaries[page] + fraction * (boundaries[page + 1] - boundaries[page])) * zoom);
+        if (rtl) {
+            move(x, y);
+        } else if (oldWidth == 0) {
+            jumpTo(initialPage);
+        } else {
+            move(x, (boundaries[page] + fraction * (boundaries[page + 1] - boundaries[page])) * zoom);
+        }
     }
 
     private float maxX() { return Math.max(0, getWidth() * (zoom - 1)); }
 
-    private float maxY() { return Math.max(0, boundaries[boundaries.length - 1] * zoom - getHeight()); }
+    private float maxY() {
+        float content = rtl ? getHeight() : boundaries[boundaries.length - 1];
+        return Math.max(0, content * zoom - getHeight());
+    }
 
     private int pageAt(float point) {
         int low = 0, high = boundaries.length - 1;
@@ -176,10 +212,7 @@ final class ReaderView extends View {
         float probe = y <= 1 ? 0 : (y + getHeight() * .5f) / zoom;
         int page = pageAt(probe);
         if (y > 1 && y >= maxY() - 1) page = source.pages.size() - 1;
-        if (page != current) {
-            current = page;
-            listener.pageChanged(current);
-        }
+        if (!rtl) setPage(page);
         postInvalidateOnAnimation();
         requestPages();
     }
@@ -192,7 +225,11 @@ final class ReaderView extends View {
     }
 
     @Override public boolean onTouchEvent(MotionEvent event) {
-        if (event.getActionMasked() == MotionEvent.ACTION_DOWN) scalingGesture = false;
+        if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+            scalingGesture = false;
+            downX = event.getX();
+            downY = event.getY();
+        }
         if (event.getPointerCount() > 1 && !scalingGesture) {
             MotionEvent cancel = MotionEvent.obtain(event);
             cancel.setAction(MotionEvent.ACTION_CANCEL);
@@ -202,6 +239,12 @@ final class ReaderView extends View {
         }
         pinch.onTouchEvent(event);
         if (!scalingGesture) gestures.onTouchEvent(event);
+        if (rtl && !scalingGesture && zoom <= 1.01f && event.getActionMasked() == MotionEvent.ACTION_UP) {
+            float delta = event.getX() - downX;
+            if (Math.abs(delta) > 36 * density && Math.abs(delta) > Math.abs(event.getY() - downY)) {
+                jumpTo(current + (delta > 0 ? 1 : -1));
+            }
+        }
         return true;
     }
 
@@ -215,14 +258,16 @@ final class ReaderView extends View {
         super.onInitializeAccessibilityNodeInfo(info);
         info.setScrollable(true);
         info.setText("Page " + (current + 1) + " of " + source.pages.size());
-        if (y > 0) info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_BACKWARD);
-        if (y < maxY()) info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_FORWARD);
+        if (rtl ? current > 0 : y > 0) info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_BACKWARD);
+        if (rtl ? current + 1 < source.pages.size() : y < maxY()) info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_FORWARD);
     }
 
     @Override public boolean performAccessibilityAction(int action, Bundle arguments) {
         if (action == AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD ||
                 action == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD) {
-            move(x, y + getHeight() * (action == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD ? .85f : -.85f));
+            int direction = action == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD ? 1 : -1;
+            if (rtl) jumpTo(current + direction);
+            else move(x, y + getHeight() * .85f * direction);
             return true;
         }
         return super.performAccessibilityAction(action, arguments);
@@ -231,12 +276,23 @@ final class ReaderView extends View {
     @Override protected void onDraw(Canvas canvas) {
         canvas.drawColor(0xff080b0d);
         if (released || getWidth() == 0) return;
-        int first = pageAt(y / zoom);
-        int last = pageAt((y + getHeight()) / zoom);
+        int first = firstVisiblePage();
+        int last = lastVisiblePage();
         for (int i = first; i <= last; i++) {
             float top = boundaries[i] * zoom - y;
             float bottom = (boundaries[i + 1] - 5 * density) * zoom - y;
-            rect.set(-x, top, getWidth() * zoom - x, bottom);
+            if (rtl) {
+                ComicSource.Page page = source.pages.get(i);
+                float fit = Math.min(getWidth() / (float) page.width(), getHeight() / (float) page.height()) * zoom;
+                float width = page.width() * fit;
+                float height = page.height() * fit;
+                float left = (getWidth() * zoom - width) / 2 - x;
+                top = (getHeight() * zoom - height) / 2 - y;
+                bottom = top + height;
+                rect.set(left, top, left + width, bottom);
+            } else {
+                rect.set(-x, top, getWidth() * zoom - x, bottom);
+            }
             Rendered base = cache.get(i);
             Rendered loaded = zoom >= 1.7f ? details.get(i) : null;
             if (loaded == null) loaded = base;
@@ -257,6 +313,9 @@ final class ReaderView extends View {
         }
     }
 
+    private int firstVisiblePage() { return rtl ? current : pageAt(y / zoom); }
+    private int lastVisiblePage() { return rtl ? current : pageAt((y + getHeight()) / zoom); }
+
     private void requestPages() {
         if (!rendering && !renderPosted && !released) {
             renderPosted = true;
@@ -266,8 +325,8 @@ final class ReaderView extends View {
 
     private void scheduleRender() {
         if (released || rendering || getWidth() <= 0 || getHeight() <= 0) return;
-        int first = pageAt(y / zoom);
-        int last = pageAt((y + getHeight()) / zoom);
+        int first = firstVisiblePage();
+        int last = lastVisiblePage();
         int width = Math.min(getWidth(), 2600);
 
         for (int i = first; i <= last; i++) {
@@ -319,7 +378,7 @@ final class ReaderView extends View {
                 } else {
                     (sharp ? failedDetails : failed).add(page);
                 }
-                if (page >= pageAt(y / zoom) && page <= pageAt((y + getHeight()) / zoom)) {
+                if (page >= firstVisiblePage() && page <= lastVisiblePage()) {
                     postInvalidateOnAnimation();
                 }
                 scheduleRender();

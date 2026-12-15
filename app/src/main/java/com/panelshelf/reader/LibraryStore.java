@@ -44,6 +44,7 @@ final class LibraryStore {
         final List<Uri> extra = new ArrayList<>();
         final Set<String> hidden = new HashSet<>();
         final List<String> order = new ArrayList<>();
+        final LinkedHashMap<String, String> series = new LinkedHashMap<>();
         float coverPosition;
         int listPosition;
         int listTop;
@@ -72,7 +73,11 @@ final class LibraryStore {
         prefs = context.getSharedPreferences("reader", Context.MODE_PRIVATE);
         resolver = context.getContentResolver();
         if (!index.getBaseFile().exists()) return;
-        JSONArray records = new JSONArray(new String(index.readFully(), StandardCharsets.UTF_8));
+        libraries.addAll(decode(new JSONArray(new String(index.readFully(), StandardCharsets.UTF_8))));
+    }
+
+    static List<Library> decode(JSONArray records) throws JSONException {
+        List<Library> decoded = new ArrayList<>();
         for (int i = 0; i < records.length(); i++) {
             JSONObject record = records.getJSONObject(i);
             Library library = new Library(record.getString("id"), record.getString("name"),
@@ -89,11 +94,16 @@ final class LibraryStore {
             if (order != null) {
                 for (int j = 0; j < order.length(); j++) library.order.add(order.getString(j));
             }
-            libraries.add(library);
+            JSONObject groups = record.optJSONObject("series");
+            if (groups != null) groups.keys().forEachRemaining(key ->
+                    library.series.put(key, groups.optString(key)));
+            if (!DocumentsContract.isTreeUri(library.folder)) throw new JSONException("Invalid library folder");
+            decoded.add(library);
         }
+        return decoded;
     }
 
-    void save() throws IOException, JSONException {
+    JSONArray encode() throws JSONException {
         JSONArray records = new JSONArray();
         for (Library library : libraries) {
             JSONArray extra = new JSONArray();
@@ -105,8 +115,14 @@ final class LibraryStore {
             record.put("extra", extra);
             record.put("hidden", new JSONArray(library.hidden));
             record.put("order", new JSONArray(library.order));
+            record.put("series", new JSONObject(library.series));
             records.put(record);
         }
+        return records;
+    }
+
+    void save() throws IOException, JSONException {
+        JSONArray records = encode();
         FileOutputStream out = index.startWrite();
         try {
             out.write(records.toString().getBytes(StandardCharsets.UTF_8));

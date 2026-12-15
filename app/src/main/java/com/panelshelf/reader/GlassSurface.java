@@ -63,15 +63,15 @@ final class GlassSurface extends Drawable {
                 backdrop = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
                 Canvas canvas = new Canvas(backdrop);
                 Paint glow = new Paint();
-                canvas.drawColor(dark ? 0xff1d1522 : 0xffdecfd3);
+                canvas.drawColor(dark ? 0xff0b101a : 0xffedf2fc);
                 glow.setShader(new RadialGradient(width * .06f, height * .14f, width * .93f,
-                        dark ? 0xff532f59 : 0xffe5c2b8, Color.TRANSPARENT, Shader.TileMode.CLAMP));
+                        dark ? 0xff1b3769 : 0xffcfdef9, Color.TRANSPARENT, Shader.TileMode.CLAMP));
                 canvas.drawRect(0, 0, width, height, glow);
                 glow.setShader(new RadialGradient(width * .98f, height * .43f, width * .82f,
-                        dark ? 0xff4d293d : 0xffd4bddf, Color.TRANSPARENT, Shader.TileMode.CLAMP));
+                        dark ? 0xff121f41 : 0xffe2ebfa, Color.TRANSPARENT, Shader.TileMode.CLAMP));
                 canvas.drawRect(0, 0, width, height, glow);
                 glow.setShader(new RadialGradient(width * .22f, height * .92f, width * .92f,
-                        dark ? 0xff352748 : 0xffdfc4be, Color.TRANSPARENT, Shader.TileMode.CLAMP));
+                        dark ? 0xff35192c : 0xfff3dce6, Color.TRANSPARENT, Shader.TileMode.CLAMP));
                 canvas.drawRect(0, 0, width, height, glow);
                 backdrop.prepareToDraw();
             }

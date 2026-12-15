@@ -7,14 +7,14 @@ Comic Manager is an offline Android comic library and reader for Android 11 or n
 The shelves below contain fictional comics made for the screenshots.
 
 <p>
-  <img src="screenshots/library.png" width="260" alt="Comic library and cover carousel">
-  <img src="screenshots/comic-files.png" width="260" alt="Comic file list with cover thumbnails">
+  <img src="screenshots/library.png" width="260" alt="Light mode comic library">
+  <img src="screenshots/library-dark.png" width="260" alt="Dark mode comic library">
   <img src="screenshots/reader.png" width="260" alt="Fullscreen comic reader">
 </p>
 
 <img src="screenshots/landscape.png" width="780" alt="Landscape carousel with reader controls">
 
-[First-run setup](screenshots/onboarding.png) · [Settings](screenshots/settings.png)
+[Comic files](screenshots/comic-files.png) · [Light settings](screenshots/settings.png) · [Dark settings](screenshots/settings-dark.png) · [First-run setup](screenshots/onboarding.png)
 
 ## Open a library
 
@@ -23,6 +23,20 @@ Choose **Create your first library** to name a shelf and confirm its storage fol
 The library scans subfolders for comics. It groups loose images in each folder as one comic. Swipe the carousel to browse and tap a cover to open it. Swipe up anywhere on the shelf outside the library pill to reach the comic files. In that list, choose **Reorder** and use the arrows to move titles. The list and carousel share the saved order. Scroll vertically in the reader, pinch to zoom, or double-tap to toggle zoom. Tap once to reveal reader controls. Settings offers Light, Dark, AMOLED, and Follow device. The reader settings control the page indicator, screen wake, resume position, and double-tap zoom. Changes apply immediately.
 
 Tap the library pill to pick a shelf or add another. With multiple libraries, swipe up on the pill for the next shelf or down for the previous one. Open **Manage** to rename a library, add individual files, hide or restore comics, rescan, change the storage folder, or delete the library. The app opens source files with read-only access.
+
+## Reading and library tools
+
+- **Continue reading** shows recently opened comics and their progress on the shelf. Tap an entry to resume at the saved page.
+- **Search** looks across your libraries and filters by Unread, In progress, or Finished.
+- Tap the reader once to reveal **Pages** and **Reader options**. Pages shows thumbnails and jumps to a page. Reader options includes bookmarks, marking a comic finished, and choosing vertical scrolling or right-to-left pages. Swipe right to advance in right-to-left mode. Settings controls the default.
+- Open **Manage → Series** to group volumes. The series follows your custom library order, and the last page offers **Next volume**.
+- **Backup and restore** in Settings exports an offline JSON file containing library organization, series, bookmarks, per-comic reading modes, and progress. You can restore on the welcome screen. After restoring on another device, reconnect each folder through **Manage → Change storage folder**. Keep the same folder layout inside each library so Android storage paths can be remapped. Select externally added files again if Android no longer grants access.
+
+## App lock
+
+Open **Settings → App lock** to choose a PIN or password. Comic Manager asks for it on launch and when you return from the background. After setting it up, you can enable fingerprint unlock through Android’s biometric prompt when the device has a supported biometric enrolled. The app credential remains available as a fallback. App lock protects access to the app screen. Your comic files remain in Android storage.
+
+Swipe the cover carousel to browse. Where a comic title is truncated, use the down chevron to expand it in place.
 
 ## Formats
 
