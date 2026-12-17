@@ -70,9 +70,11 @@ final class GlassSurface extends Drawable {
                 glow.setShader(new RadialGradient(width * .98f, height * .43f, width * .82f,
                         dark ? 0xff121f41 : 0xffe2ebfa, Color.TRANSPARENT, Shader.TileMode.CLAMP));
                 canvas.drawRect(0, 0, width, height, glow);
-                glow.setShader(new RadialGradient(width * .22f, height * .92f, width * .92f,
-                        dark ? 0xff35192c : 0xfff3dce6, Color.TRANSPARENT, Shader.TileMode.CLAMP));
-                canvas.drawRect(0, 0, width, height, glow);
+                if (!dark) {
+                    glow.setShader(new RadialGradient(width * .22f, height * .92f, width * .92f,
+                            0xfff3dce6, Color.TRANSPARENT, Shader.TileMode.CLAMP));
+                    canvas.drawRect(0, 0, width, height, glow);
+                }
                 backdrop.prepareToDraw();
             }
 

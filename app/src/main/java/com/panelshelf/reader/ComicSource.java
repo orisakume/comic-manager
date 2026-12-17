@@ -48,6 +48,8 @@ final class ComicSource implements AutoCloseable {
     private final File work;
     final List<Page> pages = new ArrayList<>();
     private PdfRenderer pdf;
+    private ZipFile pageArchive;
+    private final List<ZipEntry> archivedPages = new ArrayList<>();
     private long copiedBytes;
     private boolean closed;
 
@@ -81,7 +83,10 @@ final class ComicSource implements AutoCloseable {
             bookImage(comic.uri(), null, comic.name(), coverOnly);
             return;
         }
+        boolean zip = !coverOnly && ("cbz".equals(comic.format()) || "zip".equals(comic.format()));
+        if (zip && openZipDirectly(comic.uri())) return;
         File input = copy(comic.uri());
+        if (zip && openZipPages(input)) return;
         if ("pdf".equals(comic.format())) {
             ParcelFileDescriptor descriptor = ParcelFileDescriptor.open(input, ParcelFileDescriptor.MODE_READ_ONLY);
             try {
@@ -116,6 +121,51 @@ final class ComicSource implements AutoCloseable {
             if (coverOnly && !pages.isEmpty()) break;
         }
         Files.deleteIfExists(input.toPath());
+    }
+
+    private boolean openZipDirectly(Uri uri) throws IOException {
+        try (ParcelFileDescriptor descriptor = context.getContentResolver().openFileDescriptor(uri, "r")) {
+            if (descriptor == null || descriptor.getStatSize() <= 0
+                    || descriptor.getStatSize() > 4L * 1024 * 1024 * 1024) return false;
+            return openZipPages(new File("/proc/self/fd/" + descriptor.getFd()));
+        } catch (IOException error) {
+            checkInterrupted();
+            return false;
+        }
+    }
+
+    private boolean openZipPages(File input) throws IOException {
+        try (ZipFile zip = new ZipFile(input)) {
+            List<? extends ZipEntry> images = zip.stream().filter(entry -> !entry.isDirectory()
+                    && LibraryStore.isImage(entry.getName())).sorted(Comparator.comparing(
+                    ZipEntry::getName, LibraryStore::naturalCompare)).collect(java.util.stream.Collectors.toList());
+            if (images.isEmpty()) return false;
+            List<Page> indexed = new ArrayList<>(images.size());
+            long totalBytes = 0;
+            for (ZipEntry entry : images) {
+                checkInterrupted();
+                long bytes = entry.getSize();
+                if (bytes < 0 || bytes > 256L * 1024 * 1024) return false;
+                totalBytes += bytes;
+                if (totalBytes > 4L * 1024 * 1024 * 1024) return false;
+                String extension = LibraryStore.extension(entry.getName());
+                if ("tif".equals(extension) || "tiff".equals(extension)) return false;
+                BitmapFactory.Options dimensions = new BitmapFactory.Options();
+                dimensions.inJustDecodeBounds = true;
+                try (InputStream stream = zip.getInputStream(entry)) {
+                    BitmapFactory.decodeStream(stream, null, dimensions);
+                }
+                if (dimensions.outWidth <= 0 || dimensions.outHeight <= 0) return false;
+                indexed.add(new Page(null, null, dimensions.outWidth, dimensions.outHeight, indexed.size(), "zip"));
+            }
+            pageArchive = new ZipFile(input);
+            archivedPages.addAll(images);
+            pages.addAll(indexed);
+            return true;
+        } catch (IOException | IllegalArgumentException error) {
+            checkInterrupted();
+            return false;
+        }
     }
 
     private List<ArchiveImage> epubPages(File input, List<ArchiveImage> images, boolean coverOnly) throws Exception {
@@ -313,7 +363,8 @@ final class ComicSource implements AutoCloseable {
             options.inSampleSize *= 2;
         }
         while (Math.max(page.width(), page.height()) / options.inSampleSize > 4800) options.inSampleSize *= 2;
-        try (InputStream stream = imageStream(page.file(), page.uri())) {
+        try (InputStream stream = "zip".equals(page.kind()) ? pageArchive.getInputStream(archivedPages.get(page.index()))
+                : imageStream(page.file(), page.uri())) {
             Bitmap bitmap = BitmapFactory.decodeStream(stream, null, options);
             if (bitmap == null) throw new IOException("Could not decode this image page.");
             if (maxBytes > 0 && (bitmap.getWidth() > width || bitmap.getHeight() > height)) {
@@ -340,6 +391,9 @@ final class ComicSource implements AutoCloseable {
         if (closed) return;
         closed = true;
         if (pdf != null) pdf.close();
+        if (pageArchive != null) {
+            try { pageArchive.close(); } catch (IOException ignored) {}
+        }
         clear(work);
     }
 }

@@ -29,8 +29,13 @@ import java.util.UUID;
 
 final class LibraryStore {
     record PageFile(Uri uri, String name) {}
-    record Comic(Uri uri, String name, String format, List<PageFile> images) {
+    record Comic(Uri uri, String name, String format, List<PageFile> images, String customTitle,
+                 long size, long modified) {
         String title() {
+            return customTitle == null ? originalTitle() : customTitle;
+        }
+
+        String originalTitle() {
             if (!images.isEmpty()) return name;
             int dot = name.lastIndexOf('.');
             return dot > 0 ? name.substring(0, dot) : name;
@@ -42,9 +47,11 @@ final class LibraryStore {
         String name;
         final Uri folder;
         final List<Uri> extra = new ArrayList<>();
+        final List<Uri> extraFolders = new ArrayList<>();
         final Set<String> hidden = new HashSet<>();
         final List<String> order = new ArrayList<>();
         final LinkedHashMap<String, String> series = new LinkedHashMap<>();
+        final LinkedHashMap<String, String> titles = new LinkedHashMap<>();
         float coverPosition;
         int listPosition;
         int listTop;
@@ -86,6 +93,11 @@ final class LibraryStore {
             if (extra != null) {
                 for (int j = 0; j < extra.length(); j++) library.extra.add(Uri.parse(extra.getString(j)));
             }
+            JSONArray folders = record.optJSONArray("extraFolders");
+            if (folders != null) for (int j = 0; j < folders.length(); j++) {
+                Uri folder = Uri.parse(folders.getString(j));
+                if (DocumentsContract.isTreeUri(folder)) library.extraFolders.add(folder);
+            }
             JSONArray hidden = record.optJSONArray("hidden");
             if (hidden != null) {
                 for (int j = 0; j < hidden.length(); j++) library.hidden.add(hidden.getString(j));
@@ -97,6 +109,11 @@ final class LibraryStore {
             JSONObject groups = record.optJSONObject("series");
             if (groups != null) groups.keys().forEachRemaining(key ->
                     library.series.put(key, groups.optString(key)));
+            JSONObject titles = record.optJSONObject("titles");
+            if (titles != null) titles.keys().forEachRemaining(key -> {
+                String title = titles.optString(key).trim();
+                if (!title.isEmpty()) library.titles.put(key, title);
+            });
             if (!DocumentsContract.isTreeUri(library.folder)) throw new JSONException("Invalid library folder");
             decoded.add(library);
         }
@@ -113,9 +130,13 @@ final class LibraryStore {
             record.put("name", library.name);
             record.put("folder", library.folder.toString());
             record.put("extra", extra);
+            JSONArray folders = new JSONArray();
+            for (Uri folder : library.extraFolders) folders.put(folder.toString());
+            record.put("extraFolders", folders);
             record.put("hidden", new JSONArray(library.hidden));
             record.put("order", new JSONArray(library.order));
             record.put("series", new JSONObject(library.series));
+            record.put("titles", new JSONObject(library.titles));
             records.put(record);
         }
         return records;
@@ -138,51 +159,61 @@ final class LibraryStore {
         List<Uri> extra = new ArrayList<>(library.extra);
         LinkedHashMap<String, Comic> comics = new LinkedHashMap<>();
         boolean unavailable = false;
-        try {
-            Uri tree = library.folder;
-            String id = DocumentsContract.getTreeDocumentId(tree);
-            Uri root = DocumentsContract.buildDocumentUriUsingTree(tree, id);
-            String name = displayName(root);
-            ArrayDeque<Node> pending = new ArrayDeque<>();
-            pending.add(new Node(root, id, name, true));
-            Set<String> visited = new HashSet<>();
-            while (!pending.isEmpty()) {
-                if (Thread.currentThread().isInterrupted()) return new Shelf(List.of(), false);
-                Node folder = pending.removeFirst();
-                if (!visited.add(folder.id)) continue;
-                List<PageFile> images = new ArrayList<>();
-                Uri childQuery = DocumentsContract.buildChildDocumentsUriUsingTree(tree, folder.id);
-                String[] columns = {Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME,
-                        Document.COLUMN_MIME_TYPE};
-                try (Cursor cursor = resolver.query(childQuery, columns, null, null, null)) {
-                    if (cursor == null) throw new IOException("Folder is unavailable");
-                    while (cursor.moveToNext()) {
-                        String childId = cursor.getString(0);
-                        String childName = cursor.getString(1);
-                        if (childId == null || childName == null || childName.startsWith(".")) continue;
-                        Uri child = DocumentsContract.buildDocumentUriUsingTree(tree, childId);
-                        if (Document.MIME_TYPE_DIR.equals(cursor.getString(2))) {
-                            pending.add(new Node(child, childId, childName, true));
-                        } else if (isImage(childName)) {
-                            images.add(new PageFile(child, childName));
-                        } else {
-                            addFile(comics, hidden, child, childName);
+        List<Uri> folders = new ArrayList<>();
+        folders.add(library.folder);
+        folders.addAll(library.extraFolders);
+        for (Uri tree : folders) {
+            try {
+                String id = DocumentsContract.getTreeDocumentId(tree);
+                Uri root = DocumentsContract.buildDocumentUriUsingTree(tree, id);
+                String name = displayName(root);
+                ArrayDeque<Node> pending = new ArrayDeque<>();
+                pending.add(new Node(root, id, name, true));
+                Set<String> visited = new HashSet<>();
+                while (!pending.isEmpty()) {
+                    if (Thread.currentThread().isInterrupted()) return new Shelf(List.of(), false);
+                    Node folder = pending.removeFirst();
+                    if (!visited.add(folder.id)) continue;
+                    List<PageFile> images = new ArrayList<>();
+                    long imageSize = 0, imageModified = 0;
+                    Uri childQuery = DocumentsContract.buildChildDocumentsUriUsingTree(tree, folder.id);
+                    String[] columns = {Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME,
+                            Document.COLUMN_MIME_TYPE, Document.COLUMN_SIZE, Document.COLUMN_LAST_MODIFIED};
+                    try (Cursor cursor = resolver.query(childQuery, columns, null, null, null)) {
+                        if (cursor == null) throw new IOException("Folder is unavailable");
+                        while (cursor.moveToNext()) {
+                            String childId = cursor.getString(0);
+                            String childName = cursor.getString(1);
+                            if (childId == null || childName == null || childName.startsWith(".")) continue;
+                            Uri child = DocumentsContract.buildDocumentUriUsingTree(tree, childId);
+                            if (Document.MIME_TYPE_DIR.equals(cursor.getString(2))) {
+                                pending.add(new Node(child, childId, childName, true));
+                            } else if (isImage(childName)) {
+                                images.add(new PageFile(child, childName));
+                                imageSize += cursor.getLong(3);
+                                imageModified = Math.max(imageModified, cursor.getLong(4));
+                            } else {
+                                addFile(comics, hidden, child, childName, cursor.getLong(3), cursor.getLong(4));
+                            }
                         }
+                    } catch (Exception error) {
+                        unavailable = true;
                     }
-                } catch (Exception error) {
-                    unavailable = true;
+                    if (!images.isEmpty() && !hidden.contains(key(folder.uri))) {
+                        images.sort(Comparator.comparing(PageFile::name, LibraryStore::naturalCompare));
+                        comics.putIfAbsent(key(folder.uri), new Comic(folder.uri, folder.name, "folder",
+                                images, null, imageSize, imageModified));
+                    }
                 }
-                if (!images.isEmpty() && !hidden.contains(key(folder.uri))) {
-                    images.sort(Comparator.comparing(PageFile::name, LibraryStore::naturalCompare));
-                    comics.put(key(folder.uri), new Comic(folder.uri, folder.name, "folder", images));
-                }
+            } catch (Exception error) {
+                unavailable = true;
             }
-        } catch (Exception error) {
-            unavailable = true;
         }
         for (Uri uri : extra) {
-            try {
-                addFile(comics, hidden, uri, displayName(uri));
+            try (Cursor cursor = resolver.query(uri, new String[]{Document.COLUMN_DISPLAY_NAME,
+                    Document.COLUMN_SIZE, Document.COLUMN_LAST_MODIFIED}, null, null, null)) {
+                if (cursor == null || !cursor.moveToFirst()) throw new IOException("File is unavailable");
+                addFile(comics, hidden, uri, cursor.getString(0), cursor.getLong(1), cursor.getLong(2));
             } catch (Exception error) {
                 unavailable = true;
             }
@@ -196,6 +227,11 @@ final class LibraryStore {
             result.sort(Comparator.comparingInt(comic ->
                     positions.getOrDefault(key(comic.uri()), Integer.MAX_VALUE)));
         }
+        result.replaceAll(comic -> {
+            String title = library.titles.get(key(comic.uri()));
+            return title == null ? comic : new Comic(comic.uri(), comic.name(), comic.format(), comic.images(),
+                    title, comic.size(), comic.modified());
+        });
         return new Shelf(result, unavailable);
     }
 
@@ -208,10 +244,12 @@ final class LibraryStore {
         throw new IOException("File is unavailable");
     }
 
-    private static void addFile(LinkedHashMap<String, Comic> comics, Set<String> hidden, Uri uri, String name) {
+    private static void addFile(LinkedHashMap<String, Comic> comics, Set<String> hidden, Uri uri,
+                                String name, long size, long modified) {
+        if (name == null) return;
         String suffix = extension(name);
         if (supported(name) && !hidden.contains(key(uri))) {
-            comics.putIfAbsent(key(uri), new Comic(uri, name, suffix, List.of()));
+            comics.putIfAbsent(key(uri), new Comic(uri, name, suffix, List.of(), null, size, modified));
         }
     }
 

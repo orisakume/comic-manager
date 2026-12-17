@@ -14,7 +14,7 @@ import java.util.List;
 import java.util.Map;
 
 final class ReadingData {
-    private static final String[] PREFIXES = {"page:", "total:", "recent:", "marks:", "mode:", "finished:", "favorite:"};
+    private static final String[] PREFIXES = {"page:", "total:", "recent:", "marks:", "mode:", "finished:", "favorite:", "added:"};
     private final SharedPreferences prefs;
 
     ReadingData(SharedPreferences prefs) { this.prefs = prefs; }
@@ -22,6 +22,19 @@ final class ReadingData {
     int page(String key) { return prefs.getInt("page:" + key, 0); }
     int total(String key) { return prefs.getInt("total:" + key, 0); }
     long recent(String key) { return prefs.getLong("recent:" + key, 0); }
+    long added(String key) { return prefs.getLong("added:" + key, 0); }
+
+    void recordAdded(List<LibraryStore.Comic> comics) {
+        SharedPreferences.Editor edit = null;
+        long now = System.currentTimeMillis();
+        for (LibraryStore.Comic comic : comics) {
+            String key = "added:" + LibraryStore.key(comic.uri());
+            if (prefs.contains(key)) continue;
+            if (edit == null) edit = prefs.edit();
+            edit.putLong(key, now);
+        }
+        if (edit != null) edit.apply();
+    }
     boolean finished(String key) { return prefs.getBoolean("finished:" + key, false); }
     boolean favorite(String key) { return prefs.getBoolean("favorite:" + key, false); }
     void toggleFavorite(String key) {
@@ -104,7 +117,7 @@ final class ReadingData {
         if (prefix == null) return;
         switch (prefix) {
             case "page:", "total:" -> { if (value instanceof Number n && n.intValue() >= 0) edit.putInt(key, n.intValue()); }
-            case "recent:" -> { if (value instanceof Number n && n.longValue() >= 0) edit.putLong(key, n.longValue()); }
+            case "recent:", "added:" -> { if (value instanceof Number n && n.longValue() >= 0) edit.putLong(key, n.longValue()); }
             case "mode:", "finished:", "favorite:" -> { if (value instanceof Boolean enabled) edit.putBoolean(key, enabled); }
             case "marks:" -> { if (value instanceof String marks) edit.putString(key, marks); }
             default -> {}

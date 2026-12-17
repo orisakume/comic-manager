@@ -67,7 +67,8 @@ final class ReaderView extends View {
     private boolean rendering;
     private boolean released;
 
-    ReaderView(Context context, ComicSource source, ExecutorService worker, int start, Listener listener) {
+    ReaderView(Context context, ComicSource source, ExecutorService worker, int start,
+               Bitmap firstPage, int firstPageWidth, Listener listener) {
         super(context);
         this.source = source;
         this.worker = worker;
@@ -76,6 +77,7 @@ final class ReaderView extends View {
         boundaries = new float[source.pages.size() + 1];
         initialPage = Math.min(source.pages.size() - 1, Math.max(0, start));
         current = initialPage;
+        if (firstPage != null) cache.put(initialPage, new Rendered(firstPage, firstPageWidth));
         setFocusable(true);
         setClickable(true);
         setContentDescription("Comic pages");
