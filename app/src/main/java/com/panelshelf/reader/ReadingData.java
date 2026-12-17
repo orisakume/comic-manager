@@ -14,7 +14,7 @@ import java.util.List;
 import java.util.Map;
 
 final class ReadingData {
-    private static final String[] PREFIXES = {"page:", "total:", "recent:", "marks:", "mode:", "finished:"};
+    private static final String[] PREFIXES = {"page:", "total:", "recent:", "marks:", "mode:", "finished:", "favorite:"};
     private final SharedPreferences prefs;
 
     ReadingData(SharedPreferences prefs) { this.prefs = prefs; }
@@ -23,6 +23,10 @@ final class ReadingData {
     int total(String key) { return prefs.getInt("total:" + key, 0); }
     long recent(String key) { return prefs.getLong("recent:" + key, 0); }
     boolean finished(String key) { return prefs.getBoolean("finished:" + key, false); }
+    boolean favorite(String key) { return prefs.getBoolean("favorite:" + key, false); }
+    void toggleFavorite(String key) {
+        prefs.edit().putBoolean("favorite:" + key, !favorite(key)).apply();
+    }
     boolean rtl(String key) { return prefs.getBoolean("mode:" + key, prefs.getBoolean("defaultRtl", false)); }
 
     void progress(String key, int page, int count, boolean recordVisit, boolean completed) {
@@ -101,7 +105,7 @@ final class ReadingData {
         switch (prefix) {
             case "page:", "total:" -> { if (value instanceof Number n && n.intValue() >= 0) edit.putInt(key, n.intValue()); }
             case "recent:" -> { if (value instanceof Number n && n.longValue() >= 0) edit.putLong(key, n.longValue()); }
-            case "mode:", "finished:" -> { if (value instanceof Boolean enabled) edit.putBoolean(key, enabled); }
+            case "mode:", "finished:", "favorite:" -> { if (value instanceof Boolean enabled) edit.putBoolean(key, enabled); }
             case "marks:" -> { if (value instanceof String marks) edit.putString(key, marks); }
             default -> {}
         }

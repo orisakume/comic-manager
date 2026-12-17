@@ -47,13 +47,13 @@ public final class MainActivity extends Activity {
     private final LruCache<String, LibraryStore.Shelf> shelfCache = new LruCache<>(6);
     private ListView shelfList;
     private ComicRows comicRows;
-    private TextView orderButton;
-    private boolean ordering;
+    private int gridColumns;
     private int shownSelection = -1;
     private float rotatedHeaderFraction;
     private float rotatedRowFraction = -1;
     private ExpandableTitle comicTitle;
     private TextView comicPosition;
+    private FavoriteButton selectedFavorite;
     private AppLock appLock;
     private Dialog lockScreen;
     private Dialog settingsScreen;
@@ -400,7 +400,9 @@ public final class MainActivity extends Activity {
         rememberShelfPosition();
         if (active != null) {
             active.coverPosition = Math.round(active.coverPosition);
-            if (active.listPosition == 0 && active.listTop < 0 && root.getHeight() > 0) {
+            if (gridColumns > 0 && active.listPosition > 0) {
+                active.listPosition = 1 + (active.listPosition - 1) * gridColumns / gridColumnCount();
+            } else if (active.listPosition == 0 && active.listTop < 0 && root.getHeight() > 0) {
                 View firstComic = shelfList.getChildAt(1);
                 if (firstComic instanceof ComicRow && shelfList.getHeight() > 0) {
                     active.listPosition = 1;
@@ -420,6 +422,10 @@ public final class MainActivity extends Activity {
                 && getResources().getConfiguration().screenWidthDp >= 520;
     }
 
+    private int gridColumnCount() {
+        return Math.max(2, (getResources().getConfiguration().screenWidthDp - 44) / 155);
+    }
+
     private void showShelf(boolean loading, boolean unavailable) {
         systemBars();
         flow = null;
@@ -435,6 +441,8 @@ public final class MainActivity extends Activity {
 
         root = column();
         boolean landscape = landscapeShelf();
+        boolean grid = store.prefs.getBoolean("libraryGrid", false);
+        gridColumns = grid ? gridColumnCount() : 0;
         root.setPadding(dp(22), dp(10), dp(22), 0);
         LinearLayout heading = line();
         ImageView mark = new ImageView(this);
@@ -472,28 +480,27 @@ public final class MainActivity extends Activity {
         if (comics.isEmpty()) {
             showEmpty(loading, unavailable);
         } else {
-            showCarousel(comics, landscape);
-            continueShelf();
-            gap(root, landscape ? 16 : 26);
-            LinearLayout files = line();
-            files.addView(label("Comic files", 22, text, true), new LinearLayout.LayoutParams(0, WRAP, 1));
-            if (comics.size() > 1) {
-                orderButton = button(ordering ? "Done" : "Reorder", false, () -> {
-                    ordering = !ordering;
-                    orderButton.setText(ordering ? "Done" : "Reorder");
-                    comicRows.notifyDataSetChanged();
-                });
-                files.addView(orderButton);
+            if (!grid) {
+                showCarousel(comics, landscape);
+                continueShelf(root);
+                gap(root, landscape ? 16 : 26);
             }
-            root.addView(files);
+            root.addView(label("Comic files", 22, text, true));
             gap(root, 8);
         }
         shelfList.addHeaderView(root, null, false);
-        comicRows = new ComicRows(comics);
+        if (gridColumns > 0 && !comics.isEmpty()) {
+            LinearLayout footer = column();
+            footer.setPadding(dp(22), 0, dp(22), 0);
+            continueShelf(footer);
+            if (footer.getChildCount() > 0) shelfList.addFooterView(footer, null, false);
+        }
+        comicRows = new ComicRows(comics, gridColumns);
         shelfList.setAdapter(comicRows);
+        shelfList.setOnDragListener(new ComicOrderDrag(shelfList, comicRows));
         if (!loading && active != null && !comics.isEmpty() &&
                 (active.listPosition > 0 || active.listTop < 0)) {
-            int position = Math.min(active.listPosition, comics.size());
+            int position = Math.min(active.listPosition, comicRows.getCount());
             if (rotatedRowFraction >= 0) {
                 float fraction = rotatedRowFraction;
                 rotatedRowFraction = -1;
@@ -517,7 +524,7 @@ public final class MainActivity extends Activity {
         }
         shelfList.setOnItemClickListener((parent, view, position, id) -> {
             int index = position - shelfList.getHeaderViewsCount();
-            if (index >= 0 && index < comics.size() && !ordering) openShelfComic(index);
+            if (gridColumns == 0 && index >= 0 && index < comics.size()) openShelfComic(index);
         });
     }
 
@@ -526,6 +533,41 @@ public final class MainActivity extends Activity {
         button.setBackground(new android.graphics.drawable.InsetDrawable(glassRipple(18, false), dp(6)));
         button.setPadding(0, 0, 0, 0);
         return button;
+    }
+
+    private final class FavoriteButton extends ImageButton {
+        private LibraryStore.Comic comic;
+
+        FavoriteButton() {
+            super(MainActivity.this);
+            setImageResource(R.drawable.ic_favorite);
+            setScaleType(ImageView.ScaleType.CENTER);
+            setBackground(new InsetDrawable(new RippleDrawable(ColorStateList.valueOf(0x55ffffff),
+                    shape(0xff162238, 0xff71839f, 20), null), dp(5)));
+            setPadding(0, 0, 0, 0);
+            setOnClickListener(view -> {
+                reading.toggleFavorite(LibraryStore.key(comic.uri()));
+                refresh();
+                if (flow == null) return;
+                selectedFavorite.refresh();
+                for (int i = 0; i < shelfList.getChildCount(); i++) {
+                    if (shelfList.getChildAt(i) instanceof ComicRow row) row.favorite.refresh();
+                }
+            });
+        }
+
+        void bind(LibraryStore.Comic value) {
+            comic = value;
+            refresh();
+        }
+
+        void refresh() {
+            if (comic == null) return;
+            boolean favorite = reading.favorite(LibraryStore.key(comic.uri()));
+            setImageResource(favorite ? R.drawable.ic_favorite_red : R.drawable.ic_favorite);
+            setContentDescription((favorite ? "Unfavorite " : "Favorite ") + comic.title());
+            setStateDescription(favorite ? "Favorited" : "Not favorited");
+        }
     }
 
     private View libraryPill() {
@@ -599,23 +641,110 @@ public final class MainActivity extends Activity {
 
     private final class ComicRows extends BaseAdapter {
         private final List<LibraryStore.Comic> entries;
+        private final int columns;
+        private List<LibraryStore.Comic> preview;
 
-        ComicRows(List<LibraryStore.Comic> entries) { this.entries = entries; }
-        @Override public int getCount() { return entries.size(); }
-        @Override public LibraryStore.Comic getItem(int position) { return entries.get(position); }
+        ComicRows(List<LibraryStore.Comic> entries, int columns) {
+            this.entries = entries;
+            this.columns = columns;
+        }
+        @Override public int getCount() {
+            return columns == 0 ? entries.size() : (entries.size() + columns - 1) / columns;
+        }
+        @Override public LibraryStore.Comic getItem(int position) {
+            return displayed().get(position * Math.max(1, columns));
+        }
         @Override public long getItemId(int position) { return position; }
 
+        private List<LibraryStore.Comic> displayed() {
+            return preview == null ? entries : preview;
+        }
+
         @Override public View getView(int position, View recycled, android.view.ViewGroup parent) {
+            if (columns > 0) {
+                ComicGridRow row = recycled instanceof ComicGridRow existing
+                        ? existing : new ComicGridRow(columns);
+                row.bind(displayed(), position * columns);
+                return row;
+            }
             ComicRow row = recycled instanceof ComicRow existing ? existing : new ComicRow();
             row.bind(getItem(position), position);
             return row;
         }
     }
 
+    private final class ComicGridRow extends LinearLayout {
+        private final int columns;
+
+        ComicGridRow(int columns) {
+            super(MainActivity.this);
+            this.columns = columns;
+            setPadding(dp(22), dp(5), dp(22), dp(5));
+            setBaselineAligned(false);
+            for (int col = 0; col < columns; col++) {
+                LinearLayout card = column();
+                card.setPadding(dp(8), dp(8), dp(8), dp(8));
+                card.setBackground(glassRipple(18, false));
+                ImageView cover = new ImageView(MainActivity.this);
+                cover.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                cover.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+                FrameLayout art = new FrameLayout(MainActivity.this);
+                art.addView(cover, new FrameLayout.LayoutParams(MATCH, MATCH));
+                art.addView(new FavoriteButton(), new FrameLayout.LayoutParams(dp(48), dp(48),
+                        Gravity.TOP | Gravity.END));
+                card.addView(art, new LayoutParams(MATCH, dp(150)));
+                gap(card, 8);
+                TextView title = label("", 14, text, true);
+                title.setLines(2);
+                title.setEllipsize(TextUtils.TruncateAt.END);
+                card.addView(title, new LayoutParams(MATCH, WRAP));
+                LayoutParams params = new LayoutParams(0, WRAP, 1);
+                if (col > 0) params.setMarginStart(dp(10));
+                addView(card, params);
+            }
+        }
+
+        void bind(List<LibraryStore.Comic> entries, int start) {
+            for (int col = 0; col < columns; col++) {
+                LinearLayout card = (LinearLayout) getChildAt(col);
+                int index = start + col;
+                boolean visible = index < entries.size();
+                card.setVisibility(visible ? VISIBLE : INVISIBLE);
+                if (!visible) continue;
+                LibraryStore.Comic comic = entries.get(index);
+                card.setTag(comic);
+                FrameLayout art = (FrameLayout) card.getChildAt(0);
+                ImageView cover = (ImageView) art.getChildAt(0);
+                bindCover(cover, comic);
+                ((FavoriteButton) art.getChildAt(1)).bind(comic);
+                ((TextView) card.getChildAt(card.getChildCount() - 1)).setText(comic.title());
+                card.setOnClickListener(view -> openShelfComic(index));
+                card.setOnLongClickListener(view -> startComicDrag(view, index));
+            }
+            refreshCovers();
+        }
+
+        void refreshCovers() {
+            for (int col = 0; col < columns; col++) {
+                LinearLayout card = (LinearLayout) getChildAt(col);
+                if (card.getVisibility() != VISIBLE) continue;
+                FrameLayout art = (FrameLayout) card.getChildAt(0);
+                ImageView cover = (ImageView) art.getChildAt(0);
+                refreshThumbnail(cover, (LibraryStore.Comic) cover.getTag());
+            }
+        }
+
+        @Override protected void onAttachedToWindow() {
+            super.onAttachedToWindow();
+            refreshCovers();
+        }
+    }
+
     private final class ComicRow extends LinearLayout {
         private final ExpandableTitle title;
-        private final TextView format, up, down;
+        private final TextView format;
         private final ImageView thumbnail;
+        private final FavoriteButton favorite;
         private LibraryStore.Comic boundComic;
 
         ComicRow() {
@@ -626,7 +755,9 @@ public final class MainActivity extends Activity {
 
             LinearLayout card = line();
             card.setPadding(dp(14), dp(10), dp(10), dp(10));
-            card.setBackground(glass(22, false));
+            card.setBackground(glassRipple(22, false));
+            card.setOnClickListener(view -> openShelfComic((int) getTag()));
+            card.setOnLongClickListener(view -> startComicDrag(view, (int) getTag()));
             addView(card, new LinearLayout.LayoutParams(MATCH, WRAP));
             thumbnail = new ImageView(MainActivity.this);
             thumbnail.setScaleType(ImageView.ScaleType.FIT_CENTER);
@@ -643,67 +774,229 @@ public final class MainActivity extends Activity {
             format = label("", 12, muted, false);
             labels.addView(format);
             card.addView(labels, new LinearLayout.LayoutParams(0, WRAP, 1));
-            up = button("↑", false, () -> moveComic((int) getTag(), -1));
-            down = button("↓", false, () -> moveComic((int) getTag(), 1));
-            card.addView(up, new LinearLayout.LayoutParams(dp(48), dp(48)));
-            LinearLayout.LayoutParams last = new LinearLayout.LayoutParams(dp(48), dp(48));
-            last.leftMargin = dp(6);
-            card.addView(down, last);
+            favorite = new FavoriteButton();
+            card.addView(favorite, new LinearLayout.LayoutParams(dp(48), dp(48)));
         }
 
         void bind(LibraryStore.Comic comic, int index) {
             setTag(index);
             boundComic = comic;
-            thumbnail.setImageDrawable(null);
-            refreshCover();
+            bindCover(thumbnail, comic);
             title.setText(comic.title());
             format.setText(comic.images().isEmpty() ? comic.format().toUpperCase(Locale.ROOT) : "Image folder");
-            up.setContentDescription("Move " + comic.title() + " up");
-            down.setContentDescription("Move " + comic.title() + " down");
-            up.setVisibility(ordering ? VISIBLE : GONE);
-            down.setVisibility(ordering ? VISIBLE : GONE);
-            up.setEnabled(index > 0);
-            down.setEnabled(index + 1 < comics.size());
-            up.setAlpha(up.isEnabled() ? 1f : .38f);
-            down.setAlpha(down.isEnabled() ? 1f : .38f);
+            favorite.bind(comic);
         }
 
         void refreshCover() {
-            Bitmap cover = getCover(boundComic);
-            if (cover != null && (!(thumbnail.getDrawable() instanceof BitmapDrawable drawable) ||
-                    drawable.getBitmap() != cover)) {
-                thumbnail.setImageBitmap(cover);
-            }
+            refreshThumbnail(thumbnail, boundComic);
+        }
+
+        @Override protected void onAttachedToWindow() {
+            super.onAttachedToWindow();
+            refreshCover();
+        }
+    }
+
+    private void bindCover(ImageView view, LibraryStore.Comic comic) {
+        if (!comic.equals(view.getTag())) {
+            view.setTag(comic);
+            view.setImageResource(R.drawable.ic_panelshelf);
+            view.setImageAlpha(95);
+        }
+        refreshThumbnail(view, comic);
+    }
+
+    private void refreshThumbnail(ImageView view, LibraryStore.Comic comic) {
+        if (comic == null || view.getImageAlpha() == 255) return;
+        Bitmap cover = getCover(comic);
+        if (cover != null && (!(view.getDrawable() instanceof BitmapDrawable drawable) ||
+                drawable.getBitmap() != cover)) {
+            view.setImageBitmap(cover);
+            view.setImageAlpha(255);
         }
     }
 
     private void refreshVisibleThumbnails() {
-        if (flow == null || shelfList == null) return;
+        if (shelfList == null) return;
         for (int i = 0; i < shelfList.getChildCount(); i++) {
             if (shelfList.getChildAt(i) instanceof ComicRow row) row.refreshCover();
+            if (shelfList.getChildAt(i) instanceof ComicGridRow row) row.refreshCovers();
         }
     }
 
-    private void moveComic(int index, int direction) {
-        int destination = index + direction;
+    private boolean startComicDrag(View card, int index) {
+        return comics.size() > 1 && card.startDragAndDrop(null, new View.DragShadowBuilder(card),
+                comics.get(index), 0);
+    }
+
+    private final class ComicOrderDrag implements View.OnDragListener {
+        private final ListView list;
+        private final ComicRows rows;
+        private int scrollStep;
+        private float dragX, dragY;
+        private LibraryStore.Comic dragging;
+        private final Runnable scroll = new Runnable() {
+            @Override public void run() {
+                if (scrollStep == 0 || !list.isAttachedToWindow()) return;
+                list.scrollListBy(scrollStep);
+                previewAt(dragX, dragY);
+                list.postOnAnimation(this);
+            }
+        };
+
+        ComicOrderDrag(ListView list, ComicRows rows) {
+            this.list = list;
+            this.rows = rows;
+        }
+
+        @Override public boolean onDrag(View view, DragEvent event) {
+            if (!(event.getLocalState() instanceof LibraryStore.Comic comic)) return false;
+            switch (event.getAction()) {
+                case DragEvent.ACTION_DRAG_STARTED -> {
+                    if (!comics.contains(comic)) return false;
+                    dragging = comic;
+                    rows.preview = new ArrayList<>(comics);
+                }
+                case DragEvent.ACTION_DRAG_LOCATION -> {
+                    int edge = dp(56);
+                    dragX = event.getX();
+                    dragY = event.getY();
+                    int step = dragY < edge ? -dp(6) : dragY > list.getHeight() - edge ? dp(6) : 0;
+                    if (step != scrollStep) {
+                        stopScrolling();
+                        scrollStep = step;
+                        if (step != 0) list.postOnAnimation(scroll);
+                    }
+                    previewAt(dragX, dragY);
+                }
+                case DragEvent.ACTION_DRAG_EXITED -> stopScrolling();
+                case DragEvent.ACTION_DRAG_ENDED -> {
+                    stopScrolling();
+                    clearPreview();
+                }
+                case DragEvent.ACTION_DROP -> {
+                    stopScrolling();
+                    int destination = destinationAt(event.getX(), event.getY());
+                    clearPreview();
+                    if (destination < 0 || list != shelfList) return false;
+                    reorderComic(comics.indexOf(comic), destination);
+                }
+                default -> { }
+            }
+            return true;
+        }
+
+        private int destinationAt(float x, float y) {
+            int position = list.pointToPosition((int) x, (int) y);
+            int row = position - list.getHeaderViewsCount();
+            if (row < 0 || row >= rows.getCount()) return -1;
+            if (rows.columns == 0) return row;
+            View item = list.getChildAt(position - list.getFirstVisiblePosition());
+            if (!(item instanceof ComicGridRow gridRow)) return -1;
+            int column = 0;
+            for (int i = 1; i < rows.columns; i++) {
+                if (x < item.getLeft() + gridRow.getChildAt(i).getLeft()) break;
+                column = i;
+            }
+            return Math.min(rows.entries.size() - 1, row * rows.columns + column);
+        }
+
+        private void previewAt(float x, float y) {
+            if (rows.preview == null) return;
+            int destination = destinationAt(x, y);
+            int previous = rows.preview.indexOf(dragging);
+            if (destination < 0 || previous == destination) return;
+            Map<LibraryStore.Comic, PointF> before = new HashMap<>();
+            visibleCards((comic, card, point) -> before.put(comic,
+                    new PointF(point.x + card.getTranslationX(), point.y + card.getTranslationY())));
+            rows.preview.remove(previous);
+            rows.preview.add(destination, dragging);
+            refreshRows();
+            list.getViewTreeObserver().addOnPreDrawListener(new ViewTreeObserver.OnPreDrawListener() {
+                @Override public boolean onPreDraw() {
+                    list.getViewTreeObserver().removeOnPreDrawListener(this);
+                    if (rows.preview == null) return true;
+                    visibleCards((comic, card, point) -> {
+                        card.animate().cancel();
+                        PointF old = before.get(comic);
+                        card.setTranslationX(old == null ? 0f : old.x - point.x);
+                        card.setTranslationY(old == null ? 0f : old.y - point.y);
+                        card.animate().translationX(0f).translationY(0f).setDuration(170).start();
+                    });
+                    return true;
+                }
+            });
+        }
+
+        private interface VisibleCard {
+            void accept(LibraryStore.Comic comic, View view, PointF position);
+        }
+
+        private void visibleCards(VisibleCard visitor) {
+            for (int i = 0; i < list.getChildCount(); i++) {
+                View item = list.getChildAt(i);
+                if (item instanceof ComicRow row && row.boundComic != null) {
+                    visitor.accept(row.boundComic, row, new PointF(row.getLeft(), row.getTop()));
+                } else if (item instanceof ComicGridRow grid) {
+                    for (int col = 0; col < grid.getChildCount(); col++) {
+                        View card = grid.getChildAt(col);
+                        if (card.getVisibility() != View.VISIBLE) continue;
+                        if (card.getTag() instanceof LibraryStore.Comic comic) {
+                            visitor.accept(comic, card, new PointF(
+                                    grid.getLeft() + card.getLeft(), grid.getTop() + card.getTop()));
+                        }
+                    }
+                }
+            }
+        }
+
+        private void clearPreview() {
+            if (rows.preview == null) return;
+            rows.preview = null;
+            dragging = null;
+            refreshRows();
+        }
+
+        private void refreshRows() {
+            int first = list.getFirstVisiblePosition();
+            View firstRow = list.getChildAt(0);
+            int top = firstRow == null ? 0 : firstRow.getTop() - list.getPaddingTop();
+            rows.notifyDataSetChanged();
+            list.setSelectionFromTop(first, top);
+        }
+
+        private void stopScrolling() {
+            scrollStep = 0;
+            list.removeCallbacks(scroll);
+        }
+    }
+
+    private void reorderComic(int index, int destination) {
         if (index < 0 || index >= comics.size() || destination < 0 || destination >= comics.size()) return;
-        LibraryStore.Comic selected = comics.get(flow.selected());
+        if (index == destination) return;
+        LibraryStore.Comic selected = comics.get(flow == null
+                ? Math.min((int) active.coverPosition, comics.size() - 1) : flow.selected());
         List<String> previousOrder = new ArrayList<>(active.order);
-        Collections.swap(comics, index, destination);
+        LibraryStore.Comic moving = comics.remove(index);
+        comics.add(destination, moving);
         active.order.clear();
         for (LibraryStore.Comic comic : comics) active.order.add(LibraryStore.key(comic.uri()));
         if (!save()) {
             active.order.clear();
             active.order.addAll(previousOrder);
-            Collections.swap(comics, index, destination);
+            comics.remove(destination);
+            comics.add(index, moving);
             return;
         }
         int first = shelfList.getFirstVisiblePosition();
         View firstRow = shelfList.getChildAt(0);
         int top = firstRow == null ? 0 : firstRow.getTop();
         shownSelection = -1;
-        flow.jumpTo(comics.indexOf(selected));
-        updateSelection();
+        active.coverPosition = comics.indexOf(selected);
+        if (flow != null) {
+            flow.jumpTo(comics.indexOf(selected));
+            updateSelection();
+        }
         comicRows.notifyDataSetChanged();
         shelfList.setSelectionFromTop(first, top - shelfList.getPaddingTop());
     }
@@ -783,6 +1076,8 @@ public final class MainActivity extends Activity {
         comicPosition.setGravity(Gravity.CENTER);
         selection.addView(comicPosition);
         focus.addView(selection, new LinearLayout.LayoutParams(0, WRAP, 1));
+        selectedFavorite = new FavoriteButton();
+        focus.addView(selectedFavorite, new LinearLayout.LayoutParams(dp(48), dp(48)));
         controls.addView(focus);
         updateSelection();
         gap(controls, 12);
@@ -806,6 +1101,7 @@ public final class MainActivity extends Activity {
         if (shownSelection == index) return;
         shownSelection = index;
         comicTitle.setText(comics.get(index).title());
+        selectedFavorite.bind(comics.get(index));
         preloadCovers(index);
         comicPosition.setText((index + 1) + " / " + comics.size());
     }
@@ -872,9 +1168,9 @@ public final class MainActivity extends Activity {
                 else covers.put(key, finalResult);
                 if (flow != null) {
                     flow.invalidate();
-                    preloadCovers(flow.selected());
                 }
                 refreshVisibleThumbnails();
+                if (flow != null) preloadCovers(flow.selected());
             });
         });
         return null;
@@ -914,7 +1210,6 @@ public final class MainActivity extends Activity {
 
     private void selectLibrary(LibraryStore.Library library) {
         rememberShelfPosition();
-        ordering = false;
         active = library;
         store.prefs.edit().putString("library", library.id).apply();
         showCachedShelf();
@@ -1357,7 +1652,6 @@ public final class MainActivity extends Activity {
                         return;
                     }
                     shelfCache.remove(library.id);
-                    ordering = false;
                     active = store.libraries.isEmpty() ? null : store.libraries.get(Math.min(index, store.libraries.size() - 1));
                     store.prefs.edit().putString("library", active == null ? "" : active.id).apply();
                     showHome();
@@ -1693,6 +1987,10 @@ public final class MainActivity extends Activity {
         themes.check(ids[themeChoice()]);
         panel.addView(themes, new LinearLayout.LayoutParams(MATCH, WRAP));
 
+        gap(panel, 10);
+        settingToggle(panel, "Grid view", "Show comic covers and titles in your saved library order.",
+                "libraryGrid", false);
+
         gap(panel, 23);
         settingsHeading(panel, "Reader");
         settingToggle(panel, "Show page indicator", "Display your page number while reading.", "pageIndicator", true);
@@ -1780,6 +2078,13 @@ public final class MainActivity extends Activity {
             boolean checked = !store.prefs.getBoolean(key, defaultValue);
             store.prefs.edit().putBoolean(key, checked).apply();
             updateTile.run();
+            if (key.equals("libraryGrid")) {
+                for (LibraryStore.Library library : store.libraries) {
+                    library.listPosition = library.listTop = 0;
+                }
+                if (reader == null) showHome();
+                return;
+            }
             if (reader == null) return;
             switch (key) {
                 case "pageIndicator" -> updatePageBadge(reader.page());
@@ -1829,7 +2134,7 @@ public final class MainActivity extends Activity {
         query.setSingleLine(true);
         android.widget.Spinner filter = new android.widget.Spinner(builder.getContext());
         ArrayAdapter<String> filters = new ArrayAdapter<>(builder.getContext(), android.R.layout.simple_spinner_item,
-                new String[]{"All comics", "Unread", "In progress", "Finished"});
+                new String[]{"All comics", "Unread", "In progress", "Finished", "Favorites"});
         filters.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
         filter.setAdapter(filters);
         panel.addView(query);
@@ -1868,7 +2173,7 @@ public final class MainActivity extends Activity {
                 boolean started = reading.total(key) > 0 || reading.page(key) > 0;
                 if (!entry.comic().title().toLowerCase(Locale.ROOT).contains(needle) ||
                         selected == 1 && (started || finished) || selected == 2 && (!started || finished) ||
-                        selected == 3 && !finished) continue;
+                        selected == 3 && !finished || selected == 4 && !reading.favorite(key)) continue;
                 visible.add(entry);
             }
             labels.notifyDataSetChanged();
@@ -1913,7 +2218,7 @@ public final class MainActivity extends Activity {
         return previousPage > 0 ? "Page " + (previousPage + 1) : "Unread";
     }
 
-    private void continueShelf() {
+    private void continueShelf(LinearLayout shelf) {
         List<LibraryStore.Comic> recent = new ArrayList<>();
         for (LibraryStore.Comic comic : comics) {
             if (reading.recent(LibraryStore.key(comic.uri())) > 0) recent.add(comic);
@@ -1921,11 +2226,11 @@ public final class MainActivity extends Activity {
         if (recent.isEmpty()) return;
         recent.sort(Comparator.comparingLong((LibraryStore.Comic comic) ->
                 reading.recent(LibraryStore.key(comic.uri()))).reversed());
-        gap(root, 16);
-        root.addView(label("Continue reading", 20, text, true));
+        gap(shelf, 16);
+        shelf.addView(label("Continue reading", 20, text, true));
         for (LibraryStore.Comic comic : recent.subList(0, Math.min(3, recent.size()))) {
             String key = LibraryStore.key(comic.uri());
-            gap(root, 8);
+            gap(shelf, 8);
             LinearLayout card = column();
             card.setPadding(dp(12), 0, dp(12), dp(10));
             card.setBackground(glass(18, false));
@@ -1947,7 +2252,7 @@ public final class MainActivity extends Activity {
             progress.setProgress(reading.finished(key) ? total : Math.min(total, reading.page(key) + 1));
             progress.setProgressTintList(ColorStateList.valueOf(signalColor()));
             card.addView(progress, new LinearLayout.LayoutParams(MATCH, dp(8)));
-            root.addView(card, new LinearLayout.LayoutParams(MATCH, WRAP));
+            shelf.addView(card, new LinearLayout.LayoutParams(MATCH, WRAP));
         }
     }
 
